@@ -128,6 +128,21 @@ ohg download "https://hongguoduanju.com/detail?series_id=${SERIES_ID}" --jobs 1 
 
 如果只下载一集，也可以用 `play <短剧> --episode N --download PATH`。
 
+#### 自动重跑直到下完
+
+`scripts/download-series.sh` 反复执行 `ohg download`，直到全部分集保存（详情链接还会生成合并文件）。参数原样传给 `ohg download`：
+
+```sh
+scripts/download-series.sh "https://hongguoduanju.com/detail?series_id=${SERIES_ID}"
+```
+
+- 每轮失败后等待 60 秒再试，等待时间逐轮翻倍，最长 900 秒。默认不限轮数，可用 `MAX_ATTEMPTS` 限制。
+- 参数错误（退出码 2）时立即停止。合并步骤出错时也立即停止，例如合并目标已存在、分集比目录时长短、流格式不一致。这些错误来自已下载的本地文件，重跑不能解决。
+- 带 `--pick` 时只在启动时选一次，之后每轮都用选中的剧 ID。
+- 脚本收到 Ctrl-C 或 `kill` 时，会把信号转发给正在运行的下载，然后退出。
+- 默认清除 `http_proxy` 等代理变量，所有请求直连。设 `KEEP_PROXY=1` 保留代理。
+- 直连要求 `ffmpeg` 能自行解析域名。完全静态链接的 glibc 版 FFmpeg（例如 johnvansickle.com 的构建）解析 DNS 时会段错误。应改用动态链接的版本，例如发行版软件包或 conda-forge 的 `ffmpeg`。
+
 ### 弹幕
 
 | 命令 | 作用 |
