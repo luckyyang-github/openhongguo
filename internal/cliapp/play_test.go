@@ -191,7 +191,7 @@ func TestDownloadDefaultsToTitleDirAndReportsFailures(t *testing.T) {
 	svc := &seqService{playService: playService{episodes: threeEpisodes()},
 		fail: map[string]error{"7100000000000203": sdk.ErrAnonymousLimited}}
 	deps := Dependencies{Service: svc, Media: &fakeMedia{writeFiles: true}, Stdout: io.Discard, Stderr: io.Discard}
-	if code := Run(context.Background(), []string{"download", "7100000000000101"}, deps); code != ExitUnavailable {
+	if code := Run(context.Background(), []string{"download", "7100000000000101", "--no-merge"}, deps); code != ExitUnavailable {
 		t.Fatalf("exit %d", code)
 	}
 	// The title 剧/名 is made safe for a directory name.
@@ -243,7 +243,7 @@ func TestDownloadRetriesOnlyAfterNewMedia(t *testing.T) {
 			svc := &seqService{playService: playService{episodes: eps}, fail: tc.fail}
 			var stderr bytes.Buffer
 			deps := Dependencies{Service: svc, Media: &fakeMedia{writeFiles: true}, Stderr: &stderr}
-			code := Run(context.Background(), []string{"download", "7100000000000101", "--dir", dir, "--jobs", "1"}, deps)
+			code := Run(context.Background(), []string{"download", "7100000000000101", "--no-merge", "--dir", dir, "--jobs", "1"}, deps)
 			if code != tc.exit || !slices.Equal(svc.resolved, tc.attempts) {
 				t.Fatalf("exit %d, attempts %v, stderr %s", code, svc.resolved, &stderr)
 			}

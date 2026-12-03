@@ -23,6 +23,8 @@ type flags struct {
 	filters   []string
 	episodes  string
 	merge     string
+	noMerge   bool
+	deleteEps bool
 	retryFor  time.Duration
 	dir       string
 	jobs      int
@@ -223,6 +225,16 @@ func parseFlags(args []string) (flags, error) {
 				return flags{}, usage("--no-decrypt takes no value")
 			}
 			f.noDecrypt = true
+		case "no-merge":
+			if has {
+				return flags{}, usage("--no-merge takes no value")
+			}
+			f.noMerge = true
+		case "delete-episodes":
+			if has {
+				return flags{}, usage("--delete-episodes takes no value")
+			}
+			f.deleteEps = true
 		case "key":
 			if !has {
 				if i+1 >= len(args) {

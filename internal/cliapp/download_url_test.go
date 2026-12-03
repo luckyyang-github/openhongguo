@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -154,7 +155,7 @@ func TestDownloadEmptyMediaTriesBackup(t *testing.T) {
 	}
 }
 
-func TestDownloadDetailURLMerges(t *testing.T) {
+func TestDownloadFullSeriesMerges(t *testing.T) {
 	if _, err := exec.LookPath("ffprobe"); err != nil {
 		t.Skip("ffprobe is not installed")
 	}
@@ -162,12 +163,14 @@ func TestDownloadDetailURLMerges(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, clip) }))
 	defer server.Close()
 
+	// A bare ID must merge like a detail URL: both name the same series.
 	for _, tc := range []struct {
-		name, selection, output string
-		count                   int
+		name, input, selection, output string
+		count                          int
 	}{
-		{"full series after playback recovers", "", "全集.mp4", 3},
-		{"selection", "3,1", "selected.mp4", 2},
+		{"full series after playback recovers", detailURL, "", "全集.mp4", 3},
+		{"full series by ID", detailID, "", "全集.mp4", 3},
+		{"selection", detailURL, "3,1", "selected.mp4", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := newDetailCatalog()
@@ -180,7 +183,7 @@ func TestDownloadDetailURLMerges(t *testing.T) {
 			}
 			dir := t.TempDir()
 			output := filepath.Join(dir, tc.output)
-			args := []string{"download", detailURL, "--dir", dir, "--jobs", "1"}
+			args := []string{"download", tc.input, "--dir", dir, "--jobs", "1"}
 			if tc.selection != "" {
 				args = append(args, "--episodes", tc.selection, "--merge", output)
 			}
@@ -202,6 +205,103 @@ func TestDownloadDetailURLMerges(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type recordingCatalog struct {
+	*detailCatalog
+	mu       sync.Mutex
+	resolved []string
+}
+
+func (s *recordingCatalog) ResolvePlayback(ctx context.Context, id string, opts sdk.PlaybackOptions) (*model.Playback, error) {
+	s.mu.Lock()
+	s.resolved = append(s.resolved, id)
+	s.mu.Unlock()
+	return s.detailCatalog.ResolvePlayback(ctx, id, opts)
+}
+
+// Long merges are split into parts; --delete-episodes removes each part's
+// episodes once the part is verified, and a later run skips finished parts
+// instead of fetching their episodes again.
+func TestDownloadSplitsMergeAndDeletesEpisodes(t *testing.T) {
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe is not installed")
+	}
+	defer func(chunk int) { mergeChunk = chunk }(mergeChunk)
+	mergeChunk = 2
+	clip := makeDownloadTestClip(t, 1, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, clip) }))
+	defer server.Close()
+
+	dir := t.TempDir()
+	first, second := filepath.Join(dir, "全集_第001-002集.mp4"), filepath.Join(dir, "全集_第003集.mp4")
+	run := func() (*recordingCatalog, int, string, string) {
+		svc := &recordingCatalog{detailCatalog: newDetailCatalog()}
+		svc.playback = &model.Playback{Streams: []model.Stream{{URL: server.URL + "/clip.mp4"}}}
+		var out, stderr bytes.Buffer
+		deps := Dependencies{Service: svc, Media: media.New(), Stdout: &out, Stderr: &stderr}
+		code := Run(context.Background(), []string{"download", detailURL, "--dir", dir, "--jobs", "1", "--delete-episodes"}, deps)
+		return svc, code, out.String(), stderr.String()
+	}
+
+	svc, code, out, stderr := run()
+	if code != ExitOK {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	for _, line := range []string{
+		"merged\t" + first + "\t2 episodes\n", "verified\t" + first + "\n",
+		"merged\t" + second + "\t1 episodes\n", "verified\t" + second + "\n",
+		"3\t" + filepath.Join(dir, "第003集.mp4") + "\tdeleted\n",
+	} {
+		if !strings.Contains(out, line) {
+			t.Fatalf("stdout lacks %q:\n%s", line, out)
+		}
+	}
+	if names, _ := filepath.Glob(filepath.Join(dir, "第*集.mp4")); len(names) != 0 || len(svc.resolved) != 3 {
+		t.Fatalf("episodes left %q, resolved %v", names, svc.resolved)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "全集.mp4")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unsplit merge: %v", err)
+	}
+	kept, err := os.ReadFile(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Everything merged: nothing is fetched again.
+	if svc, code, _, stderr := run(); code != ExitFailure || !strings.Contains(stderr, "file already exists") || len(svc.resolved) != 0 {
+		t.Fatalf("rerun: exit %d, resolved %v, stderr %s", code, svc.resolved, stderr)
+	}
+	// A run that stopped before the second part resumes with it alone.
+	if err := os.Remove(second); err != nil {
+		t.Fatal(err)
+	}
+	svc, code, out, stderr = run()
+	if code != ExitOK || !strings.Contains(out, "merged\t"+first+"\texists\n") || !strings.Contains(out, "verified\t"+second+"\n") {
+		t.Fatalf("resume: exit %d, stdout %s, stderr %s", code, out, stderr)
+	}
+	if len(svc.resolved) != 1 || svc.resolved[0] != svc.episodes[2].ID {
+		t.Fatalf("resume fetched %v, want episode 3 only", svc.resolved)
+	}
+	if data, err := os.ReadFile(first); err != nil || !bytes.Equal(data, kept) {
+		t.Fatalf("finished part changed: %v", err)
+	}
+}
+
+func TestDownloadMergeFlagsConflict(t *testing.T) {
+	svc := newDetailCatalog()
+	deps := Dependencies{Service: svc, Media: &fakeMedia{}, Stdout: io.Discard, Stderr: io.Discard}
+	args := []string{"download", detailID, "--merge", "x.mp4", "--no-merge", "--dir", t.TempDir()}
+	if code := Run(context.Background(), args, deps); code != ExitUsage || svc.episodeID != "" {
+		t.Fatalf("exit %d, playback requested for %q", code, svc.episodeID)
+	}
+	// A title is not searched for, nor a pick asked for, first.
+	titles := &seqService{playService: playService{episodes: threeEpisodes()}}
+	deps.Service = titles
+	args = []string{"download", "剧名", "--pick", "--merge", "x.mp4", "--no-merge"}
+	if code := Run(context.Background(), args, deps); code != ExitUsage || titles.query != "" {
+		t.Fatalf("exit %d, searched for %q", code, titles.query)
 	}
 }
 

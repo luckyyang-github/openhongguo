@@ -30,6 +30,10 @@ func cmdDownload(ctx context.Context, args []string, d Dependencies) error {
 	if err != nil {
 		return err
 	}
+	// Checked before resolving a title, which may search or prompt.
+	if f.noMerge && f.merge != "" {
+		return usage("--merge and --no-merge are mutually exclusive")
+	}
 	if len(f.rest) != 1 {
 		return usage("download needs one series ID, title or Hongguo detail URL")
 	}
@@ -45,7 +49,11 @@ func cmdDownload(ctx context.Context, args []string, d Dependencies) error {
 	if err != nil {
 		return err
 	}
-	mergeAll := f.episodes == "" && (fromURL || f.merge != "")
+	// A whole-series download is joined into one file however the series was
+	// named: a detail URL, an ID and a title all address the same episodes.
+	// Merging needs the full catalog up front; --no-merge keeps the lenient
+	// path that saves whatever episodes are available.
+	mergeAll := f.episodes == "" && !f.noMerge
 	total := 0
 	if series, err := d.Service.GetSeries(ctx, id); err == nil {
 		if err := requireVideo(series); err != nil {
@@ -88,7 +96,7 @@ func cmdDownload(ctx context.Context, args []string, d Dependencies) error {
 		width = 3
 	}
 
-	if fromURL && mergeAll && f.merge == "" {
+	if mergeAll && f.merge == "" {
 		f.merge = filepath.Join(dir, "全集.mp4")
 	}
 	selected := make([]episodeTarget, 0, len(numbers))
@@ -107,19 +115,96 @@ func cmdDownload(ctx context.Context, args []string, d Dependencies) error {
 		selected = append(selected, episodeTarget{episode, filepath.Join(dir, name)})
 		files = append(files, media.EpisodeFile{Name: name, ExpectedDuration: episode.Duration})
 	}
+	var parts []mergePart
+	downloads := selected
+	if f.merge != "" {
+		// A part already on disk was merged by an earlier run, which may
+		// also have deleted its episodes: skip it, so that run can resume
+		// without fetching them again. With every part on disk there is
+		// nothing left to do.
+		all := mergeParts(f.merge, numbers, width)
+		var done []string
+		downloads = nil
+		for _, part := range all {
+			if _, err := os.Lstat(part.output); err == nil {
+				done = append(done, part.output)
+				continue
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			parts = append(parts, part)
+			downloads = append(downloads, selected[part.start:part.end]...)
+		}
+		if len(parts) == 0 {
+			return fmt.Errorf("%s: %w", strings.Join(done, ", "), os.ErrExist)
+		}
+		for _, output := range done {
+			fmt.Fprintf(d.Stdout, "merged\t%s\texists\n", output)
+		}
+	}
 	if err := cleanDownloadParts(dir); err != nil {
 		return err
 	}
-	if err := downloadEpisodes(ctx, d, selected, f.jobs, f.quality, f.retryFor, time.Minute); err != nil {
+	if err := downloadEpisodes(ctx, d, downloads, f.jobs, f.quality, f.retryFor, time.Minute); err != nil {
 		return err
 	}
-	if f.merge != "" {
-		if err := media.Concat(ctx, dir, files, f.merge); err != nil {
+	for _, part := range parts {
+		merged := files[part.start:part.end]
+		concat := media.Concat
+		if f.deleteEps {
+			// The merged file becomes the only copy, so it is checked
+			// against every episode before it is published. A part that a
+			// later run finds on disk has therefore passed that check.
+			concat = media.ConcatVerified
+		}
+		if err := concat(ctx, dir, merged, part.output); err != nil {
 			return err
 		}
-		fmt.Fprintf(d.Stdout, "merged\t%s\t%d episodes\n", f.merge, len(files))
+		fmt.Fprintf(d.Stdout, "merged\t%s\t%d episodes\n", part.output, len(merged))
+		if !f.deleteEps {
+			continue
+		}
+		fmt.Fprintf(d.Stdout, "verified\t%s\n", part.output)
+		for _, target := range selected[part.start:part.end] {
+			if err := os.Remove(target.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("delete episode %s: %w", target.path, err)
+			}
+			fmt.Fprintf(d.Stdout, "%d\t%s\tdeleted\n", target.episode.Number, target.path)
+		}
 	}
 	return nil
+}
+
+// mergeChunk is the most episodes merged into one file. A longer merge is
+// split into several, about 1 GB each at Hongguo's usual bitrates.
+var mergeChunk = 150
+
+// mergePart is one merged file and the range of selected episodes it holds.
+type mergePart struct {
+	output     string
+	start, end int
+}
+
+// mergeParts splits a merge of the numbered episodes into files of at most
+// mergeChunk episodes. A merge that fits in one file keeps the requested
+// name; otherwise each part is named after its episodes, as in
+// 全集_第001-150集.mp4, which also tells an earlier run's parts apart.
+func mergeParts(output string, numbers []int, width int) []mergePart {
+	if len(numbers) <= mergeChunk {
+		return []mergePart{{output, 0, len(numbers)}}
+	}
+	ext := filepath.Ext(output)
+	stem := strings.TrimSuffix(output, ext)
+	var parts []mergePart
+	for start := 0; start < len(numbers); start += mergeChunk {
+		end := min(start+mergeChunk, len(numbers))
+		span := fmt.Sprintf("第%0*d-%0*d集", width, numbers[start], width, numbers[end-1])
+		if end-start == 1 {
+			span = fmt.Sprintf("第%0*d集", width, numbers[start])
+		}
+		parts = append(parts, mergePart{stem + "_" + span + ext, start, end})
+	}
+	return parts
 }
 
 type episodeTarget struct {

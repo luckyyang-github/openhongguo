@@ -6,11 +6,15 @@
 #
 # Each round is a plain `ohg download`, which skips episodes already on disk,
 # so a round only fetches what earlier rounds missed. The loop stops when ohg
-# exits 0 (all episodes saved, and merged for a detail URL), on exit 2
-# (bad arguments), or on a merge error such as an existing merge target, an
-# episode shorter than the catalog says, or mismatched stream formats: those
-# come from files already on disk, so retrying cannot fix them. With --pick
-# the series is chosen once up front; every round then uses its ID.
+# exits 0 (all episodes saved, and merged for a whole series), on exit 2
+# (bad arguments), when every merged file already exists, or on a merge
+# error such as an episode shorter than the catalog says, mismatched video
+# formats or a failed verification: those come from files already on disk,
+# so retrying cannot fix them. With --pick the series is chosen once up
+# front; every round then uses its ID.
+#
+# Each merged file is checked against its episodes, which are then deleted
+# (ohg --delete-episodes); a series over 150 episodes becomes several files.
 #
 # Environment:
 #   OHG             ohg binary (default: bin/ohg in this repo, else ohg on PATH)
@@ -19,10 +23,11 @@
 #   MAX_DELAY       cap for RETRY_DELAY growth (default 900)
 #   RETRY_FOR       ohg --retry-for within a round, unless given in the flags (default 10m)
 #   KEEP_PROXY=1    keep the proxy variables instead of going direct
+#   KEEP_EPISODES=1 keep the episode files after merging
 set -uo pipefail
 
 if [ $# -lt 1 ]; then
-    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 fi
 
@@ -105,10 +110,15 @@ done
 if [ $has_retry_for -eq 0 ]; then
     set -- --retry-for "${RETRY_FOR:-10m}" "$@"
 fi
+# ohg deletes a merge's episodes only after checking the merged file against
+# them, and does nothing extra when a round merges nothing.
+if [ "${KEEP_EPISODES:-0}" != 1 ]; then
+    set -- --delete-episodes "$@"
+fi
 
 # Errors from the merge step (internal/media/concat.go) or a bad cached
 # episode: they depend on local files, not on the service, so stop on them.
-merge_error='file already exists|cannot stream-copy|ffmpeg concat:|ffprobe |video duration|invalid existing episode file|no episodes to merge'
+merge_error='cannot stream-copy|ffmpeg concat:|ffprobe |video duration|video start time|unsupported audio format|verify merge|delete episode|invalid existing episode file|no episodes to merge'
 
 errlog=$(mktemp)
 child=
@@ -140,6 +150,10 @@ while :; do
     if [ $rc -eq 2 ]; then
         echo "ohg rejected the arguments (exit 2); not retrying" >&2
         exit 2
+    fi
+    if grep -q 'file already exists' "$errlog"; then
+        echo "already merged (see above); delete the merged file to merge again" >&2
+        exit "$rc"
     fi
     if grep -Eq "$merge_error" "$errlog"; then
         echo "merge step failed on files already on disk (see the error above); fix them, then re-run" >&2
