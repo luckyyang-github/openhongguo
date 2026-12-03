@@ -1,0 +1,242 @@
+package cliapp
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/beilunyang/openhongguo/internal/media"
+	"github.com/beilunyang/openhongguo/sdk"
+	"github.com/beilunyang/openhongguo/sdk/model"
+)
+
+const detailID = "7695341442876574744"
+const detailURL = "https://hongguoduanju.com/detail?series_id=" + detailID
+
+func TestDownloadDetailURL(t *testing.T) {
+	for _, raw := range []string{detailURL, "https://WWW.hongguoduanju.com/detail/?share=1&series_id=" + detailID + "#top"} {
+		if id, err := detailURLID(raw); err != nil || id != detailID {
+			t.Fatalf("detailURLID(%q) = %q, %v", raw, id, err)
+		}
+	}
+	for _, raw := range []string{
+		"https://example.org/detail?series_id=1234",
+		"https://hongguoduanju.com/play?series_id=1234",
+		"https://hongguoduanju.com/detail?share=1",
+		detailURL + "&series_id=1234",
+		"https://hongguoduanju.com/detail?series_id=invalid",
+	} {
+		svc := &seqService{}
+		deps := Dependencies{Service: svc, Media: &fakeMedia{}, Stdout: io.Discard, Stderr: io.Discard}
+		if code := Run(context.Background(), []string{"download", raw}, deps); code != ExitUsage || svc.query != "" {
+			t.Fatalf("%q: exit %d, search query %q", raw, code, svc.query)
+		}
+	}
+}
+
+type detailCatalog struct {
+	playService
+}
+
+type intermittentCatalog struct {
+	*detailCatalog
+	attempts []string
+}
+
+func (s *intermittentCatalog) ResolvePlayback(ctx context.Context, id string, opts sdk.PlaybackOptions) (*model.Playback, error) {
+	s.attempts = append(s.attempts, id)
+	if len(s.attempts) == 1 {
+		return nil, fmt.Errorf("empty playback: %w", sdk.ErrAnonymousLimited)
+	}
+	return s.detailCatalog.ResolvePlayback(ctx, id, opts)
+}
+
+func (s *detailCatalog) GetSeries(_ context.Context, id string) (*model.Series, error) {
+	if id != detailID {
+		return nil, fmt.Errorf("unexpected series ID %q", id)
+	}
+	return &model.Series{SeriesSummary: model.SeriesSummary{ID: id, Title: "Fixture", EpisodeCount: 3}, Platform: model.PlatformOuter}, nil
+}
+
+func newDetailCatalog() *detailCatalog {
+	eps := threeEpisodes()
+	for i := range eps {
+		eps[i].Playable = true
+	}
+	return &detailCatalog{playService{episodes: eps}}
+}
+
+func TestDownloadDetailURLRefusesIncompleteCatalog(t *testing.T) {
+	for _, mode := range []string{"missing", "unplayable"} {
+		t.Run(mode, func(t *testing.T) {
+			svc := newDetailCatalog()
+			if mode == "missing" {
+				svc.episodes = svc.episodes[:2]
+			} else {
+				svc.episodes[1].Playable = false
+			}
+			dir := t.TempDir()
+			deps := Dependencies{Service: svc, Media: &fakeMedia{}, Stdout: io.Discard, Stderr: io.Discard}
+			if code := Run(context.Background(), []string{"download", detailURL, "--dir", dir}, deps); code != ExitFailure {
+				t.Fatalf("exit %d", code)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "全集.mp4")); !errors.Is(err, os.ErrNotExist) || svc.episodeID != "" {
+				t.Fatalf("merged file stat: %v, playback requested for %q", err, svc.episodeID)
+			}
+		})
+	}
+}
+
+func makeDownloadTestClip(t *testing.T, videoSeconds, audioSeconds int) string {
+	t.Helper()
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg is not installed")
+	}
+	clip := filepath.Join(t.TempDir(), "clip.mp4")
+	cmd := exec.Command("ffmpeg", "-nostdin", "-v", "error",
+		"-f", "lavfi", "-i", fmt.Sprintf("color=s=32x32:r=2:d=%d", videoSeconds),
+		"-f", "lavfi", "-i", fmt.Sprintf("sine=d=%d", audioSeconds), "-c:v", "mpeg4", "-c:a", "aac", clip)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("create fixture: %v, %s", err, output)
+	}
+	return clip
+}
+
+func TestDownloadEmptyMediaTriesBackup(t *testing.T) {
+	clip := makeDownloadTestClip(t, 1, 1)
+	want, err := os.ReadFile(clip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/valid.mp4" {
+			http.ServeFile(w, r, clip)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	for _, tc := range []struct {
+		backup string
+		exit   int
+	}{{"/valid.mp4", ExitOK}, {"/also-empty.mp4", ExitFailure}} {
+		t.Run(strings.TrimPrefix(tc.backup, "/"), func(t *testing.T) {
+			svc := newDetailCatalog()
+			svc.playback = &model.Playback{Streams: []model.Stream{{URL: server.URL + "/empty.mp4", BackupURL: server.URL + tc.backup}}}
+			var stderr bytes.Buffer
+			deps := Dependencies{Service: svc, Media: media.New(), Stderr: &stderr}
+			dir := t.TempDir()
+			code := Run(context.Background(), []string{"download", detailURL, "--episodes", "1", "--dir", dir}, deps)
+			if code != tc.exit || !strings.Contains(stderr.String(), "retrying the backup URL") {
+				t.Fatalf("exit %d, stderr %s", code, &stderr)
+			}
+			if tc.exit == ExitOK {
+				got, err := os.ReadFile(filepath.Join(dir, "第001集.mp4"))
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("saved %d bytes, want %d from backup: %v", len(got), len(want), err)
+				}
+			} else if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Fatalf("files after empty backup: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestDownloadDetailURLMerges(t *testing.T) {
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe is not installed")
+	}
+	clip := makeDownloadTestClip(t, 1, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, clip) }))
+	defer server.Close()
+
+	for _, tc := range []struct {
+		name, selection, output string
+		count                   int
+	}{
+		{"full series after playback recovers", "", "全集.mp4", 3},
+		{"selection", "3,1", "selected.mp4", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newDetailCatalog()
+			svc.playback = &model.Playback{Streams: []model.Stream{{URL: server.URL + "/clip.mp4"}}}
+			var out, stderr bytes.Buffer
+			deps := Dependencies{Service: svc, Media: media.New(), Stdout: &out, Stderr: &stderr}
+			intermittent := &intermittentCatalog{detailCatalog: svc}
+			if tc.selection == "" {
+				deps.Service = intermittent
+			}
+			dir := t.TempDir()
+			output := filepath.Join(dir, tc.output)
+			args := []string{"download", detailURL, "--dir", dir, "--jobs", "1"}
+			if tc.selection != "" {
+				args = append(args, "--episodes", tc.selection, "--merge", output)
+			}
+			if code := Run(context.Background(), args, deps); code != ExitOK {
+				t.Fatalf("exit %d: %s", code, &stderr)
+			}
+			if info, err := os.Stat(output); err != nil || info.Size() == 0 || !strings.Contains(out.String(), fmt.Sprintf("merged\t%s\t%d episodes", output, tc.count)) {
+				t.Fatalf("output %q: %v, stdout: %s", output, err, &out)
+			}
+			if tc.selection == "" {
+				a, b, c := svc.episodes[0].ID, svc.episodes[1].ID, svc.episodes[2].ID
+				if !slices.Equal(intermittent.attempts, []string{a, b, a, c}) {
+					t.Fatalf("expected episode 1 to be recovered after 2, got %v", intermittent.attempts)
+				}
+			}
+			if tc.selection != "" {
+				if _, err := os.Stat(filepath.Join(dir, "第002集.mp4")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unselected episode stat: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestDownloadDetailURLRejectsCachedPreview(t *testing.T) {
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe is not installed")
+	}
+	dir := t.TempDir()
+	full := makeDownloadTestClip(t, 4, 4)
+	preview := makeDownloadTestClip(t, 1, 4)
+	original, err := os.ReadFile(preview)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := newDetailCatalog()
+	for i, clip := range []string{full, preview, full} {
+		svc.episodes[i].Duration = 4 * time.Second
+		data, err := os.ReadFile(clip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("第%03d集.mp4", i+1)), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stderr bytes.Buffer
+	deps := Dependencies{Service: svc, Media: &fakeMedia{}, Stderr: &stderr}
+	code := Run(context.Background(), []string{"download", detailURL, "--dir", dir}, deps)
+	if code != ExitFailure || !strings.Contains(stderr.String(), "第002集.mp4: video duration 1s, shorter than catalog duration 4s") {
+		t.Fatalf("exit %d, stderr %s", code, &stderr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "全集.mp4")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("merged file stat: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "第002集.mp4")); err != nil || !bytes.Equal(data, original) {
+		t.Fatalf("cached input changed: %v", err)
+	}
+}

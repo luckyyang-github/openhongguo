@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -190,13 +191,69 @@ func TestDownloadDefaultsToTitleDirAndReportsFailures(t *testing.T) {
 	svc := &seqService{playService: playService{episodes: threeEpisodes()},
 		fail: map[string]error{"7100000000000203": sdk.ErrAnonymousLimited}}
 	deps := Dependencies{Service: svc, Media: &fakeMedia{writeFiles: true}, Stdout: io.Discard, Stderr: io.Discard}
-	if code := Run(context.Background(), []string{"download", "7100000000000101"}, deps); code != ExitFailure {
+	if code := Run(context.Background(), []string{"download", "7100000000000101"}, deps); code != ExitUnavailable {
 		t.Fatalf("exit %d", code)
 	}
 	// The title 剧/名 is made safe for a directory name.
 	files, _ := filepath.Glob(filepath.Join("剧_名", "*.mp4"))
 	if len(files) != 2 {
 		t.Fatalf("files = %q", files)
+	}
+}
+
+func TestDownloadRetriesOnlyAfterNewMedia(t *testing.T) {
+	eps := threeEpisodes()
+	a, b, c := eps[0].ID, eps[1].ID, eps[2].ID
+	for _, tc := range []struct {
+		name        string
+		fail        map[string]error
+		cacheSecond bool
+		attempts    []string
+		exit        int
+		missing     string
+	}{
+		{
+			name: "all empty", fail: map[string]error{a: sdk.ErrAnonymousLimited, b: sdk.ErrAnonymousLimited, c: sdk.ErrAnonymousLimited},
+			attempts: []string{a, b, c}, exit: ExitUnavailable, missing: "1-3",
+		},
+		{
+			name: "cache is not a recovery", fail: map[string]error{a: sdk.ErrAnonymousLimited, c: sdk.ErrAnonymousLimited},
+			cacheSecond: true, attempts: []string{a, c}, exit: ExitUnavailable, missing: "1,3",
+		},
+		{
+			name: "retry once", fail: map[string]error{a: sdk.ErrAnonymousLimited},
+			attempts: []string{a, b, a, c}, exit: ExitUnavailable, missing: "1",
+		},
+		{
+			name: "unavailable content", fail: map[string]error{a: sdk.ErrContentUnavailable},
+			attempts: []string{a, b, c}, exit: ExitFailure, missing: "1",
+		},
+		{
+			name: "mixed causes", fail: map[string]error{a: sdk.ErrContentUnavailable, b: sdk.ErrAnonymousLimited},
+			attempts: []string{a, b, c, b}, exit: ExitFailure, missing: "1-2",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.cacheSecond {
+				if err := os.WriteFile(filepath.Join(dir, "第002集.mp4"), []byte("existing"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			svc := &seqService{playService: playService{episodes: eps}, fail: tc.fail}
+			var stderr bytes.Buffer
+			deps := Dependencies{Service: svc, Media: &fakeMedia{writeFiles: true}, Stderr: &stderr}
+			code := Run(context.Background(), []string{"download", "7100000000000101", "--dir", dir, "--jobs", "1"}, deps)
+			if code != tc.exit || !slices.Equal(svc.resolved, tc.attempts) {
+				t.Fatalf("exit %d, attempts %v, stderr %s", code, svc.resolved, &stderr)
+			}
+			lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
+			_, tail, ok := strings.Cut(lines[len(lines)-1], "missing episodes: ")
+			numbers, _, _ := strings.Cut(tail, ":")
+			if !ok || numbers != tc.missing {
+				t.Fatalf("missing episodes = %q, want %q in summary %q", numbers, tc.missing, lines[len(lines)-1])
+			}
+		})
 	}
 }
 

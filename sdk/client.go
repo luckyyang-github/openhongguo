@@ -209,6 +209,10 @@ func (c *Client) doOnce(ctx context.Context, method, rawURL string, headers map[
 		c.logger.Printf("HTTP %s %s -> %d", method, protocol.RedactedURL(req.URL), statusOf(resp))
 	}
 	raw, err := readAnonymous(resp)
+	if err == ErrAnonymousLimited {
+		return nil, nil, fmt.Errorf("%w (HTTP %d from %s, %d response bytes)",
+			err, resp.StatusCode, protocol.RedactedURL(req.URL), len(resp.Body))
+	}
 	if err != nil {
 		return nil, nil, err
 	}

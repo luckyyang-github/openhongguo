@@ -36,7 +36,7 @@ func run() int {
 		return cliapp.ExitFailure
 	}
 	store := filestore.New(filepath.Join(dir, "anonymous.json"))
-	client, err := adapters.NewClient("", sdk.Options{
+	opts := sdk.Options{
 		ProfileStore:       store,
 		APIOrigin:          os.Getenv("OHG_API_ORIGIN"),
 		RegisterOrigin:     os.Getenv("OHG_REGISTER_ORIGIN"),
@@ -46,7 +46,13 @@ func run() int {
 		SignerURL:     os.Getenv("OHG_SIGNER_URL"),
 		SignerToken:   os.Getenv("OHG_SIGNER_TOKEN"),
 		RetryAttempts: 3,
-	})
+	}
+	if len(os.Args) > 1 && os.Args[1] == "download" {
+		// A batch can span a playback outage. Keep its profile stable across
+		// episodes so that workers do not replace a shared profile on empty responses.
+		opts.DeviceResets = sdk.Int(0)
+	}
+	client, err := adapters.NewClient("", opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return cliapp.ExitFailure

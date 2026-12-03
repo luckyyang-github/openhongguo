@@ -3,6 +3,7 @@ package cliapp
 import (
 	"strconv"
 	"strings"
+	"time"
 )
 
 type flags struct {
@@ -21,6 +22,8 @@ type flags struct {
 	pick      bool
 	filters   []string
 	episodes  string
+	merge     string
+	retryFor  time.Duration
 	dir       string
 	jobs      int
 	all       bool
@@ -167,7 +170,7 @@ func parseFlags(args []string) (flags, error) {
 				return flags{}, usage("--pick takes no value")
 			}
 			f.pick = true
-		case "episodes", "dir":
+		case "episodes", "dir", "merge", "retry-for":
 			if !has {
 				if i+1 >= len(args) {
 					return flags{}, usage("--%s needs a value", name)
@@ -178,10 +181,19 @@ func parseFlags(args []string) (flags, error) {
 			if strings.TrimSpace(val) == "" {
 				return flags{}, usage("--%s needs a value", name)
 			}
-			if name == "episodes" {
+			switch name {
+			case "episodes":
 				f.episodes = val
-			} else {
+			case "dir":
 				f.dir = val
+			case "merge":
+				f.merge = val
+			case "retry-for":
+				delay, err := time.ParseDuration(val)
+				if err != nil || delay < 0 {
+					return flags{}, usage("--retry-for needs a non-negative duration, e.g. 45m")
+				}
+				f.retryFor = delay
 			}
 		case "jobs":
 			if !has {

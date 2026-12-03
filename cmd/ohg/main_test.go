@@ -1,10 +1,45 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+
+	"github.com/beilunyang/openhongguo/internal/cliapp"
+	"github.com/beilunyang/openhongguo/internal/protocol"
 )
+
+func TestDownloadKeepsGuestProfileOnEmptyPlayback(t *testing.T) {
+	var registrations atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case protocol.PathRegister:
+			registrations.Add(1)
+			http.SetCookie(w, &http.Cookie{Name: "ttreq", Value: "fixture-ticket", Path: "/"})
+			http.ServeFile(w, r, "../../testdata/protocol/register-response.json")
+		case protocol.PathSeries:
+			http.ServeFile(w, r, "../../testdata/protocol/series-response.json")
+		case protocol.PathPlayback, protocol.PathPlaybackV5:
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("OHG_API_ORIGIN", server.URL)
+	t.Setenv("OHG_REGISTER_ORIGIN", server.URL)
+	t.Setenv("OHG_SIGNER_URL", "")
+	t.Setenv("OHG_CONFIG_DIR", t.TempDir())
+	args := os.Args
+	t.Cleanup(func() { os.Args = args })
+	os.Args = []string{"ohg", "download", "7100000000000101", "--episodes", "1", "--dir", t.TempDir()}
+	if code := run(); code != cliapp.ExitUnavailable || registrations.Load() != 1 {
+		t.Fatalf("exit %d, registered %d times", code, registrations.Load())
+	}
+}
 
 func TestMigrateConfigCopiesProfileAndHistoryOnce(t *testing.T) {
 	base := t.TempDir()

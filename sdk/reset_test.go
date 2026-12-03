@@ -125,6 +125,11 @@ func TestZeroDeviceResetsDisablesRecovery(t *testing.T) {
 	if !errors.Is(err, sdk.ErrAnonymousLimited) || s.registers != 1 {
 		t.Fatalf("err = %v registers = %d", err, s.registers)
 	}
+	msg := err.Error()
+	if !strings.Contains(msg, "HTTP 200") || !strings.Contains(msg, protocol.PathPlayback) ||
+		!strings.Contains(msg, "0 response bytes") || strings.Contains(msg, "?") {
+		t.Fatalf("expected the empty response's status and path with no query: %s", msg)
+	}
 }
 
 func TestEmptyReadOutsidePlaybackKeepsDevice(t *testing.T) {

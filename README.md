@@ -418,6 +418,7 @@ macOS 会拦截从浏览器下载的未签名程序。解压后执行一次 `xat
 ```sh
 ohg search 全球死考
 ohg play 全球死考第一季
+ohg download "https://hongguoduanju.com/detail?series_id=${SERIES_ID}"
 ```
 
 播放需要 `mpv`、`ffplay` 或 `vlc`，下载需要 `ffmpeg`。完整用法见 [docs/cli.md](docs/cli.md)。

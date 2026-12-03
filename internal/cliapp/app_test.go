@@ -614,8 +614,8 @@ func protectedPlayback() *model.Playback {
 
 func playFixtures() []model.Episode {
 	return []model.Episode{
-		{ID: "7100000000000201", SeriesID: "7100000000000101", Number: 1},
-		{ID: "7100000000000202", SeriesID: "7100000000000101", Number: 2},
+		{ID: "7100000000000201", SeriesID: "7100000000000101", Number: 1, Playable: true},
+		{ID: "7100000000000202", SeriesID: "7100000000000101", Number: 2, Playable: true},
 	}
 }
 
@@ -941,7 +941,7 @@ func (s *seqService) GetSeries(context.Context, string) (*model.Series, error) {
 }
 
 func threeEpisodes() []model.Episode {
-	return append(playFixtures(), model.Episode{ID: "7100000000000203", SeriesID: "7100000000000101", Number: 3})
+	return append(playFixtures(), model.Episode{ID: "7100000000000203", SeriesID: "7100000000000101", Number: 3, Playable: true})
 }
 
 func TestPlayAutoplayContinuesToLastEpisode(t *testing.T) {
