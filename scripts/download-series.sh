@@ -10,7 +10,8 @@
 # (bad arguments), when every merged file already exists, or on a merge
 # error such as an episode shorter than the catalog says, mismatched video
 # formats or a failed verification: those come from files already on disk,
-# so retrying cannot fix them. With --pick the series is chosen once up
+# so retrying cannot fix them (for mismatched video formats it names
+# scripts/reencode-episodes.sh). With --pick the series is chosen once up
 # front; every round then uses its ID.
 #
 # Each merged file is checked against its episodes, which are then deleted
@@ -27,7 +28,7 @@
 set -uo pipefail
 
 if [ $# -lt 1 ]; then
-    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 fi
 
@@ -153,6 +154,21 @@ while :; do
     fi
     if grep -q 'file already exists' "$errlog"; then
         echo "already merged (see above); delete the merged file to merge again" >&2
+        exit "$rc"
+    fi
+    if grep -q 'cannot stream-copy' "$errlog"; then
+        # The episodes came from different masters; only a re-encode to one
+        # format lets the merge copy their video.
+        dir='<download-dir>'
+        prev=
+        for arg in "$@"; do
+            case $arg in --dir=*) dir=$(printf '%q' "${arg#--dir=}") ;; esac
+            [ "$prev" = --dir ] && dir=$(printf '%q' "$arg")
+            prev=$arg
+        done
+        echo "the episodes' video formats differ; re-encode them on the GPU with" >&2
+        echo "  $repo_root/scripts/reencode-episodes.sh $dir" >&2
+        echo "then re-run this command" >&2
         exit "$rc"
     fi
     if grep -Eq "$merge_error" "$errlog"; then
