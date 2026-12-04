@@ -216,7 +216,8 @@ const helpText = `ohg — anonymous short-drama catalog and playback
                           [--download PATH] [--key HEX] [--preview SECONDS] [--no-decrypt]
   ohg continue [play flags]
   ohg download <series-id|title|detail-url> [--pick] [--episodes 1-10,12] [--dir PATH]
-                          [--jobs N] [--quality Q] [--merge FILE.mp4 | --no-merge]
+                          [--jobs N] [--quality Q]
+                          [--merge FILE.mp4 | --merge-name NAME | --no-merge]
                           [--delete-episodes] [--retry-for DURATION]
   ohg danmaku <series-id|title> [--pick] [--episode N] [--json]
   ohg history [--json]
@@ -252,8 +253,10 @@ A full-series download (no --episodes), by detail URL, ID or title, also
 creates <dir>/全集.mp4 and needs every episode in the catalog to be playable.
 The merge copies the video and re-encodes the audio once, so joins are gapless.
 Use --merge FILE.mp4 to choose the output path or to join an explicit episode
-selection, or --no-merge to save only the episodes that are available. A merge
-of more than 150 episodes is split into files such as 全集_第001-150集.mp4.
+selection, or --no-merge to save only the episodes that are available.
+--merge-name NAME merges into <dir>/NAME.mp4 instead and keeps the episodes in
+<dir>/NAME/, removed when emptied, so seasons can share one --dir. A merge of
+more than 150 episodes is split into files such as 全集_第001-150集.mp4.
 A merged file already on disk counts as done: its episodes are not fetched
 again. --delete-episodes checks each new merged file against its episodes,
 then deletes them.

@@ -34,6 +34,14 @@ func cmdDownload(ctx context.Context, args []string, d Dependencies) error {
 	if f.noMerge && f.merge != "" {
 		return usage("--merge and --no-merge are mutually exclusive")
 	}
+	if f.mergeName != "" {
+		if f.merge != "" || f.noMerge {
+			return usage("--merge-name excludes --merge and --no-merge")
+		}
+		if f.mergeName, err = mergeStem(f.mergeName); err != nil {
+			return err
+		}
+	}
 	if len(f.rest) != 1 {
 		return usage("download needs one series ID, title or Hongguo detail URL")
 	}
@@ -96,7 +104,14 @@ func cmdDownload(ctx context.Context, args []string, d Dependencies) error {
 		width = 3
 	}
 
-	if mergeAll && f.merge == "" {
+	// A named merge keeps its episodes in a directory of the same name next
+	// to the merged file, so seasons that share --dir never pick up each
+	// other's episodes, interrupted parts or re-encode originals/.
+	episodeDir := dir
+	if f.mergeName != "" {
+		f.merge = filepath.Join(dir, f.mergeName+".mp4")
+		episodeDir = filepath.Join(dir, f.mergeName)
+	} else if mergeAll && f.merge == "" {
 		f.merge = filepath.Join(dir, "全集.mp4")
 	}
 	selected := make([]episodeTarget, 0, len(numbers))
@@ -112,7 +127,7 @@ func cmdDownload(ctx context.Context, args []string, d Dependencies) error {
 			}
 		}
 		name := fmt.Sprintf("第%0*d集.mp4", width, n)
-		selected = append(selected, episodeTarget{episode, filepath.Join(dir, name)})
+		selected = append(selected, episodeTarget{episode, filepath.Join(episodeDir, name)})
 		files = append(files, media.EpisodeFile{Name: name, ExpectedDuration: episode.Duration})
 	}
 	var parts []mergePart
@@ -142,7 +157,12 @@ func cmdDownload(ctx context.Context, args []string, d Dependencies) error {
 			fmt.Fprintf(d.Stdout, "merged\t%s\texists\n", output)
 		}
 	}
-	if err := cleanDownloadParts(dir); err != nil {
+	// Created only now, so a run that finds every part merged leaves no
+	// empty episode directory behind.
+	if err := os.MkdirAll(episodeDir, 0o755); err != nil {
+		return err
+	}
+	if err := cleanDownloadParts(episodeDir); err != nil {
 		return err
 	}
 	if err := downloadEpisodes(ctx, d, downloads, f.jobs, f.quality, f.retryFor, time.Minute); err != nil {
@@ -157,7 +177,7 @@ func cmdDownload(ctx context.Context, args []string, d Dependencies) error {
 			// later run finds on disk has therefore passed that check.
 			concat = media.ConcatVerified
 		}
-		if err := concat(ctx, dir, merged, part.output); err != nil {
+		if err := concat(ctx, episodeDir, merged, part.output); err != nil {
 			return err
 		}
 		fmt.Fprintf(d.Stdout, "merged\t%s\t%d episodes\n", part.output, len(merged))
@@ -172,7 +192,27 @@ func cmdDownload(ctx context.Context, args []string, d Dependencies) error {
 			fmt.Fprintf(d.Stdout, "%d\t%s\tdeleted\n", target.episode.Number, target.path)
 		}
 	}
+	if episodeDir != dir {
+		// Succeeds only once the directory is empty: it stays while
+		// episodes are kept or a re-encode left its originals/ there.
+		_ = os.Remove(episodeDir)
+	}
 	return nil
+}
+
+// mergeStem checks a --merge-name value and returns it without a trailing
+// .mp4: the stem names both the merged file (stem.mp4) and the directory of
+// its episodes (stem), so it must be a single file name, as a path belongs
+// in --merge. Characters that safeFileName would replace are refused rather
+// than rewritten, so the names on disk are exactly the ones asked for.
+func mergeStem(name string) (string, error) {
+	if ext := filepath.Ext(name); strings.EqualFold(ext, ".mp4") {
+		name = strings.TrimSuffix(name, ext)
+	}
+	if safeFileName(name) != name || name == "" {
+		return "", usage(`--merge-name needs a plain file name, without / \ : * ? " < > |, control characters, or leading or trailing spaces and dots`)
+	}
+	return name, nil
 }
 
 // mergeChunk is the most episodes merged into one file. A longer merge is

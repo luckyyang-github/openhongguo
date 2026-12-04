@@ -108,7 +108,7 @@ openhongguo-cli 是 openhongguo 的命令行工具，命令名是 `ohg`。它可
 ohg download "https://hongguoduanju.com/detail?series_id=${SERIES_ID}"
 ```
 
-用 `--episodes` 只下载选中的集。加上 `--merge FILE.mp4` 可将选集或全剧写入指定路径，相对路径从当前工作目录算起。加上 `--no-merge` 则只保存分集，不生成合并文件。`--merge` 和 `--no-merge` 不能同时使用。合并超过 150 集时，每 150 集生成一个文件，文件名后缀为集号范围，例如 `全集_第001-150集.mp4`、`全集_第151-300集.mp4`。例如：
+用 `--episodes` 只下载选中的集。加上 `--merge FILE.mp4` 可将选集或全剧写入指定路径，相对路径从当前工作目录算起。加上 `--merge-name 名称` 则写入 `<目录>/名称.mp4`，代替 `全集.mp4`，名称末尾的 `.mp4` 可省略；分集改存到 `<目录>/名称/`，这样几季可以共用同一个 `--dir`，见下文。名称只能是文件名，不能含 `/ \ : * ? " < > |`、控制字符，首尾也不能有空格或点。加上 `--no-merge` 则只保存分集，不生成合并文件。这三个选项互斥。合并超过 150 集时，每 150 集生成一个文件，文件名后缀为集号范围，例如 `全集_第001-150集.mp4`、`全集_第151-300集.mp4`。例如：
 
 ```sh
 ohg download "https://hongguoduanju.com/detail?series_id=${SERIES_ID}" --episodes 1-3 --merge '前3集.mp4'
@@ -132,14 +132,18 @@ ohg download "https://hongguoduanju.com/detail?series_id=${SERIES_ID}" --jobs 1 
 
 #### 自动重跑直到下完
 
-`scripts/download-series.sh` 反复执行 `ohg download`，直到全部分集保存（下载全剧时还会生成合并文件）。参数原样传给 `ohg download`：
+`scripts/download-series.sh` 反复执行 `ohg download`，直到全部分集保存并合并。第一个参数是剧集（详情链接、剧 ID 或剧名），第二个参数是合并文件名，两者都必填，且要写在所有选项之前。其余参数原样传给 `ohg download`：
 
 ```sh
-scripts/download-series.sh "https://hongguoduanju.com/detail?series_id=${SERIES_ID}"
+scripts/download-series.sh "https://hongguoduanju.com/detail?series_id=${SERIES_ID}" 第7季 --dir /mnt/d/Videos/某剧
 ```
 
+- 合并文件名经 `--merge-name` 传给 `ohg`，生成 `<目录>/第7季.mp4`，超过 150 集时生成 `第7季_第001-150集.mp4` 等分段文件。带 `--episodes` 时只合并选中的集。不能再加 `--merge` 或 `--no-merge`。
+- 分集、下载临时文件和重编码留下的 `originals/` 都放在这一季自己的 `<目录>/第7季/` 里。所以几季可以反复下载到同一个 `--dir`：彼此的分集、合并文件和 `originals/` 互不复用，上一季中断或保留分集也不影响下一季。合并并删除分集后，该目录变空就自动删除；保留分集或留有 `originals/` 时保留。
+- 直接放在 `<目录>` 下的旧版分集不会被复用，会重新下载到子目录。
+
 - 每轮失败后等待 60 秒再试，等待时间逐轮翻倍，最长 900 秒。默认不限轮数，可用 `MAX_ATTEMPTS` 限制。
-- 参数错误（退出码 2）时立即停止。合并步骤出错时也立即停止，例如分集比目录时长短、视频格式不一致、合并校验未通过。这些错误来自已下载的本地文件，重跑不能解决。视频格式不一致时，脚本会给出重编码命令，见下一节。
+- 参数错误（退出码 2）时立即停止。合并步骤出错时也立即停止，例如分集比目录时长短、视频格式不一致、合并校验未通过。这些错误来自已下载的本地文件，重跑不能解决。视频格式不一致时，脚本会给出重编码命令，对象是这一季的分集目录 `<目录>/第7季`，见下一节。
 - 默认加上 `--delete-episodes`：每个合并文件校验通过后删除对应分集。设 `KEEP_EPISODES=1` 保留分集。
 - 全部合并文件都已存在时立即停止，不再下载。
 - 带 `--pick` 时只在启动时选一次，之后每轮都用选中的剧 ID。

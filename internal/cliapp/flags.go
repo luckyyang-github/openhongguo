@@ -23,6 +23,7 @@ type flags struct {
 	filters   []string
 	episodes  string
 	merge     string
+	mergeName string
 	noMerge   bool
 	deleteEps bool
 	retryFor  time.Duration
@@ -172,7 +173,7 @@ func parseFlags(args []string) (flags, error) {
 				return flags{}, usage("--pick takes no value")
 			}
 			f.pick = true
-		case "episodes", "dir", "merge", "retry-for":
+		case "episodes", "dir", "merge", "merge-name", "retry-for":
 			if !has {
 				if i+1 >= len(args) {
 					return flags{}, usage("--%s needs a value", name)
@@ -190,6 +191,8 @@ func parseFlags(args []string) (flags, error) {
 				f.dir = val
 			case "merge":
 				f.merge = val
+			case "merge-name":
+				f.mergeName = val
 			case "retry-for":
 				delay, err := time.ParseDuration(val)
 				if err != nil || delay < 0 {

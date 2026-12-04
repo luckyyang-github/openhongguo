@@ -1,21 +1,30 @@
 #!/usr/bin/env bash
-# Download a series with ohg, re-running until every episode is saved.
+# Download a series with ohg, re-running until every episode is saved, and
+# merge it into a file whose name is required.
 #
-# Usage: download-series.sh <detail-url|series-id|title> [ohg download flags...]
-#   e.g. download-series.sh "https://hongguoduanju.com/detail?series_id=7684198070774402110"
+# Usage: download-series.sh <detail-url|series-id|title> <merged-name> [ohg download flags...]
+#   e.g. download-series.sh "https://hongguoduanju.com/detail?series_id=7684198070774402110" 第7季
+#
+# The series and the merged name come first, before any flag. The merged
+# file is <dir>/<merged-name>.mp4 (ohg --merge-name; a trailing .mp4 on the
+# name is optional), where <dir> is --dir or else the series title. The
+# episodes are kept apart in <dir>/<merged-name>/, removed once merged and
+# empty, so several seasons can share one --dir. With --episodes only the
+# selected episodes are merged.
 #
 # Each round is a plain `ohg download`, which skips episodes already on disk,
 # so a round only fetches what earlier rounds missed. The loop stops when ohg
-# exits 0 (all episodes saved, and merged for a whole series), on exit 2
-# (bad arguments), when every merged file already exists, or on a merge
-# error such as an episode shorter than the catalog says, mismatched video
-# formats or a failed verification: those come from files already on disk,
-# so retrying cannot fix them (for mismatched video formats it names
+# exits 0 (all episodes saved and merged), on exit 2 (bad arguments), when
+# every merged file already exists, or on a merge error such as an episode
+# shorter than the catalog says, mismatched video formats or a failed
+# verification: those come from files already on disk, so retrying cannot
+# fix them (for mismatched video formats it names
 # scripts/reencode-episodes.sh). With --pick the series is chosen once up
 # front; every round then uses its ID.
 #
 # Each merged file is checked against its episodes, which are then deleted
-# (ohg --delete-episodes); a series over 150 episodes becomes several files.
+# (ohg --delete-episodes); a merge over 150 episodes becomes several files,
+# such as <merged-name>_第001-150集.mp4.
 #
 # Environment:
 #   OHG             ohg binary (default: bin/ohg in this repo, else ohg on PATH)
@@ -27,10 +36,20 @@
 #   KEEP_EPISODES=1 keep the episode files after merging
 set -uo pipefail
 
-if [ $# -lt 1 ]; then
-    sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
+if [ $# -lt 2 ]; then
+    # The header comment, up to the first line of code.
+    sed -n '2,/^[^#]/s/^# \{0,1\}//p' "$0"
     exit 2
 fi
+for arg in "$1" "$2"; do
+    case $arg in -*)
+        echo "the series and the merged file name come first, before any flag; run without arguments for usage" >&2
+        exit 2 ;;
+    esac
+done
+# ohg checks the name (a plain file name) and places it in the download dir.
+merge_name=$2
+set -- "$1" "${@:3}"
 
 repo_root=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 ohg=${OHG:-$repo_root/bin/ohg}
@@ -65,7 +84,7 @@ if [ $pick -eq 1 ]; then
             case $arg in
             --pick|--pick=*) continue ;;
             --) after_dashdash=1; args+=("$arg"); continue ;;
-            --episodes|--dir|--jobs|--quality|--merge|--retry-for) args+=("$arg"); skip=1; continue ;;
+            --episodes|--dir|--jobs|--quality|--merge|--merge-name|--retry-for) args+=("$arg"); skip=1; continue ;;
             --*) args+=("$arg"); continue ;;
             esac
         fi
@@ -116,6 +135,7 @@ fi
 if [ "${KEEP_EPISODES:-0}" != 1 ]; then
     set -- --delete-episodes "$@"
 fi
+set -- --merge-name "$merge_name" "$@"
 
 # Errors from the merge step (internal/media/concat.go) or a bad cached
 # episode: they depend on local files, not on the service, so stop on them.
@@ -158,16 +178,18 @@ while :; do
     fi
     if grep -q 'cannot stream-copy' "$errlog"; then
         # The episodes came from different masters; only a re-encode to one
-        # format lets the merge copy their video.
-        dir='<download-dir>'
-        prev=
+        # format lets the merge copy their video. They are in the merged
+        # name's directory (see ohg --merge-name).
+        dir= prev=
         for arg in "$@"; do
-            case $arg in --dir=*) dir=$(printf '%q' "${arg#--dir=}") ;; esac
-            [ "$prev" = --dir ] && dir=$(printf '%q' "$arg")
+            case $arg in --dir=*) dir=${arg#--dir=} ;; esac
+            [ "$prev" = --dir ] && dir=$arg
             prev=$arg
         done
+        episode_dir=$(printf '%q' "${dir:+$dir/}${merge_name%.[mM][pP]4}")
+        [ -n "$dir" ] || episode_dir="<download-dir>/$episode_dir"
         echo "the episodes' video formats differ; re-encode them on the GPU with" >&2
-        echo "  $repo_root/scripts/reencode-episodes.sh $dir" >&2
+        echo "  $repo_root/scripts/reencode-episodes.sh $episode_dir" >&2
         echo "then re-run this command" >&2
         exit "$rc"
     fi

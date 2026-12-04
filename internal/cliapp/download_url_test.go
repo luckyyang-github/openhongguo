@@ -164,13 +164,16 @@ func TestDownloadFullSeriesMerges(t *testing.T) {
 	defer server.Close()
 
 	// A bare ID must merge like a detail URL: both name the same series.
+	// --merge-name places the file in the download directory, adding .mp4,
+	// and keeps the episodes in a directory of the same name.
 	for _, tc := range []struct {
-		name, input, selection, output string
-		count                          int
+		name, input, selection, mergeName, output string
+		count                                     int
 	}{
-		{"full series after playback recovers", detailURL, "", "全集.mp4", 3},
-		{"full series by ID", detailID, "", "全集.mp4", 3},
-		{"selection", detailURL, "3,1", "selected.mp4", 2},
+		{"full series after playback recovers", detailURL, "", "", "全集.mp4", 3},
+		{"full series by ID", detailID, "", "", "全集.mp4", 3},
+		{"full series named", detailID, "", "第7季", "第7季.mp4", 3},
+		{"selection", detailURL, "3,1", "", "selected.mp4", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := newDetailCatalog()
@@ -186,6 +189,9 @@ func TestDownloadFullSeriesMerges(t *testing.T) {
 			args := []string{"download", tc.input, "--dir", dir, "--jobs", "1"}
 			if tc.selection != "" {
 				args = append(args, "--episodes", tc.selection, "--merge", output)
+			}
+			if tc.mergeName != "" {
+				args = append(args, "--merge-name", tc.mergeName)
 			}
 			if code := Run(context.Background(), args, deps); code != ExitOK {
 				t.Fatalf("exit %d: %s", code, &stderr)
@@ -204,7 +210,96 @@ func TestDownloadFullSeriesMerges(t *testing.T) {
 					t.Fatalf("unselected episode stat: %v", err)
 				}
 			}
+			if tc.mergeName != "" {
+				if _, err := os.Stat(filepath.Join(dir, "全集.mp4")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("default merged file stat: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(dir, tc.mergeName, "第001集.mp4")); err != nil {
+					t.Fatalf("episode in the named directory: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(dir, "第001集.mp4")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("episode in the download directory: %v", err)
+				}
+			}
 		})
+	}
+}
+
+// Seasons downloaded into one --dir under different --merge-name values
+// must not reuse each other's files: another season's leftover episodes and
+// merged file stay untouched, and each season's episode directory goes away
+// once its episodes are merged and deleted, unless a re-encode left
+// originals/ in it.
+func TestDownloadNamedMergesShareDir(t *testing.T) {
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe is not installed")
+	}
+	clip := makeDownloadTestClip(t, 1, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, clip) }))
+	defer server.Close()
+
+	dir := t.TempDir()
+	stale := map[string]string{
+		"第001集.mp4":               "an earlier season's episode",
+		"第6季.mp4":                 "an earlier season's merge",
+		"第8季/originals/第001集.mp4": "originals left by a re-encode",
+	}
+	for name, data := range stale {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(name string) (int, string) {
+		svc := newDetailCatalog()
+		svc.playback = &model.Playback{Streams: []model.Stream{{URL: server.URL + "/clip.mp4"}}}
+		var stderr bytes.Buffer
+		deps := Dependencies{Service: svc, Media: media.New(), Stdout: io.Discard, Stderr: &stderr}
+		code := Run(context.Background(), []string{"download", detailURL, "--dir", dir, "--jobs", "1", "--delete-episodes", "--merge-name", name}, deps)
+		return code, stderr.String()
+	}
+
+	for _, name := range []string{"第7季", "第8季"} {
+		if code, stderr := run(name); code != ExitOK {
+			t.Fatalf("%s: exit %d: %s", name, code, stderr)
+		}
+		if info, err := os.Stat(filepath.Join(dir, name+".mp4")); err != nil || info.Size() == 0 {
+			t.Fatalf("%s.mp4: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "第7季")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("emptied episode directory left: %v", err)
+	}
+	if names, _ := filepath.Glob(filepath.Join(dir, "第8季", "第*集.mp4")); len(names) != 0 {
+		t.Fatalf("episodes left: %q", names)
+	}
+	for name, data := range stale {
+		if got, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name))); err != nil || string(got) != data {
+			t.Fatalf("%s changed: %q, %v", name, got, err)
+		}
+	}
+	// Finished: a rerun stops without recreating the episode directory.
+	if code, stderr := run("第7季"); code != ExitFailure || !strings.Contains(stderr, "file already exists") {
+		t.Fatalf("rerun: exit %d: %s", code, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "第7季")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rerun recreated the episode directory: %v", err)
+	}
+}
+
+func TestMergeStem(t *testing.T) {
+	for in, want := range map[string]string{"第7季": "第7季", "第7季.mp4": "第7季", "S7.MP4": "S7", "v1.5": "v1.5"} {
+		if got, err := mergeStem(in); err != nil || got != want {
+			t.Fatalf("mergeStem(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", ".", "..", ".mp4", "x..mp4", "a/b", `a\b`, "a:b", " 第7季", "第7季.", "a\tb"} {
+		if got, err := mergeStem(in); err == nil {
+			t.Fatalf("mergeStem(%q) = %q, want an error", in, got)
+		}
 	}
 }
 
@@ -302,6 +397,16 @@ func TestDownloadMergeFlagsConflict(t *testing.T) {
 	args = []string{"download", "剧名", "--pick", "--merge", "x.mp4", "--no-merge"}
 	if code := Run(context.Background(), args, deps); code != ExitUsage || titles.query != "" {
 		t.Fatalf("exit %d, searched for %q", code, titles.query)
+	}
+	for _, extra := range [][]string{
+		{"--merge-name", "x", "--merge", "x.mp4"},
+		{"--merge-name", "x", "--no-merge"},
+		{"--merge-name", "sub/x"},
+	} {
+		args = append([]string{"download", "剧名", "--pick"}, extra...)
+		if code := Run(context.Background(), args, deps); code != ExitUsage || titles.query != "" {
+			t.Fatalf("%q: exit %d, searched for %q", extra, code, titles.query)
+		}
 	}
 }
 
