@@ -18,6 +18,12 @@
 # center-cropped: a 1080x1922 episode loses its bottom 2 rows and is not
 # rescaled.
 #
+# The encoder also writes the frame rate and color tags into the parameter
+# sets, and masters can differ in both (e.g. 25 and 30 fps, or one episode
+# without color tags). Every episode gets the color tags and header frame rate
+# of one episode of the most common size. Only the header changes: timestamps
+# are copied, so a 30 fps episode keeps all its frames and still plays at 30.
+#
 # An original moves to <download-dir>/originals/ only after its re-encode is
 # complete and has the same frame and packet counts and video duration. An
 # episode whose original is already there is skipped, so an interrupted run
@@ -31,7 +37,7 @@
 set -uo pipefail
 
 if [ $# -ne 1 ] || [ ! -d "$1" ]; then
-    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+    awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
     exit 2
 fi
 dir=${1%/}
@@ -105,17 +111,18 @@ if [ ${#signature[@]} -eq ${#episodes[@]} ] && [ "$(printf '%s\n' "${signature[@
     exit 0
 fi
 
-# Target size, timescale and color tags come from the most common source
-# size, so they stay the same however many episodes a resumed run has left.
+# Target size, timescale, frame rate and color tags come from the most common
+# source size, so they stay the same however many episodes a resumed run has
+# left.
 probe_source() {
     # ffprobe prints fields in its own order, not the order asked for.
     ffprobe -v error -select_streams v:0 \
-        -show_entries stream=width,height,time_base,color_primaries,color_transfer,color_space,color_range \
+        -show_entries stream=width,height,time_base,color_primaries,color_transfer,color_space,color_range,r_frame_rate \
         -of default=noprint_wrappers=1 "$1" |
         awk -F= '{ v[$1] = $2 } END {
             if (v["width"] == "" || v["height"] == "" || v["time_base"] !~ /^1\/[0-9]+$/) exit 1
             print v["width"] "," v["height"] "," v["time_base"] "," v["color_primaries"] "," \
-                v["color_transfer"] "," v["color_space"] "," v["color_range"] }'
+                v["color_transfer"] "," v["color_space"] "," v["color_range"] "," v["r_frame_rate"] }'
 }
 declare -A source_info=()
 for name in "${sources[@]}"; do
@@ -136,8 +143,17 @@ for name in "${sources[@]}"; do
     if [ "${w}x$h" = "$size" ]; then reference=$name; break; fi
 done
 [ -n "$reference" ] || reference=${sources[0]}
-IFS=, read -r _ _ time_base _ <<<"${source_info[$reference]}"
+IFS=, read -r _ _ time_base _ _ _ _ frame_rate <<<"${source_info[$reference]}"
 timescale=${time_base#*/}
+# NVENC writes each episode's own frame rate into the VUI, so episodes from a
+# 25 and a 30 fps master get different parameter sets. hevc_metadata rewrites
+# the VPS and VUI timing of every episode to the reference's rate; it adds VPS
+# timing NVENC leaves out, so it must run on every episode, not only the odd
+# ones. Decoding and the MP4 timestamps do not use these fields.
+if [[ ! $frame_rate =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]; then
+    echo "cannot read the frame rate of $reference (got '$frame_rate')" >&2
+    exit 1
+fi
 # Explicit tags keep the parameter sets identical across episodes. A tag the
 # reference lacks takes the first value another episode has, because an
 # output left without it inherits its own source's tag, and two masters can
@@ -153,17 +169,43 @@ color_tag() {
         fi
     done
 }
-color_args=()
-for option in 4:-color_primaries 5:-color_trc 6:-colorspace 7:-color_range; do
-    value=$(color_tag "${option%%:*}")
-    [ -z "$value" ] || color_args+=("${option#*:}" "$value")
+# The encoder takes its color tags from the frames: ffmpeg ignores
+# -color_primaries and -color_trc when the frames carry their own, even
+# unknown ones, so setparams tags the frames instead. Primaries and transfer
+# are tags only: nothing here converts them, so every episode is set to the
+# target. -colorspace and -color_range make scale convert the matrix and range
+# of an episode tagged otherwise; FFmpeg negotiates them through the filter
+# graph only from 7.1 on, so older ones may not convert. An episode without a
+# matrix or range tag would be converted as if it were BT.601, which shifts its
+# colors against the others, so it is tagged with the target's first, as HD
+# players assume.
+declare -A target=()
+for option in 4:color_primaries 5:color_trc 6:colorspace 7:range; do
+    target[${option#*:}]=$(color_tag "${option%%:*}")
 done
+color_args=()
+[ -z "${target[colorspace]}" ] || color_args+=(-colorspace "${target[colorspace]}")
+[ -z "${target[range]}" ] || color_args+=(-color_range "${target[range]}")
+# The setparams filter for an episode's frames, empty when it sets nothing.
+tag_filter() {
+    local primaries trc space range params=()
+    IFS=, read -r _ _ _ primaries trc space range _ <<<"${source_info[$1]}"
+    [ -z "${target[color_primaries]}" ] || params+=("color_primaries=${target[color_primaries]}")
+    [ -z "${target[color_trc]}" ] || params+=("color_trc=${target[color_trc]}")
+    if [ -n "${target[colorspace]}" ] && ! known "$space"; then
+        params+=("colorspace=${target[colorspace]}")
+    fi
+    if [ -n "${target[range]}" ] && ! known "$range"; then
+        params+=("range=${target[range]}")
+    fi
+    [ ${#params[@]} -eq 0 ] || (IFS=:; echo "setparams=${params[*]},")
+}
 
 pending=()
 for name in "${episodes[@]}"; do
     is_done "$name" || pending+=("$name")
 done
-echo "target ${width}x$height, hevc_nvenc CQ $cq; ${#pending[@]} of ${#episodes[@]} episodes to re-encode, $jobs_max at a time" >&2
+echo "target ${width}x$height, $frame_rate fps in the header, hevc_nvenc CQ $cq; ${#pending[@]} of ${#episodes[@]} episodes to re-encode, $jobs_max at a time" >&2
 
 # Frame and packet counts per stream, and the video duration, of a file.
 stream_counts() {
@@ -188,11 +230,12 @@ encode_one() {
     # would duplicate or drop frames to force a constant rate.
     ffmpeg -v error -nostdin -y -i "$src" \
         -map 0:v:0 -map '0:a?' -map '0:s?' -map_metadata 0 -c copy \
-        -vf "scale=$width:$height:force_original_aspect_ratio=increase:force_divisible_by=2,crop=$width:$height,setsar=1,format=yuv420p" \
+        -vf "$(tag_filter "$name")scale=$width:$height:force_original_aspect_ratio=increase:force_divisible_by=2,crop=$width:$height,setsar=1,format=yuv420p" \
         -fps_mode passthrough \
         -c:v hevc_nvenc -preset p7 -tune hq -rc vbr -cq "$cq" -b:v 0 -multipass fullres \
         -rc-lookahead 32 -spatial-aq 1 -temporal-aq 1 -bf 3 -b_ref_mode middle \
-        "${color_args[@]}" -tag:v hvc1 -video_track_timescale "$timescale" \
+        "${color_args[@]}" -bsf:v "hevc_metadata=tick_rate=$frame_rate" \
+        -tag:v hvc1 -video_track_timescale "$timescale" \
         -f mp4 "$tmp" &
     ff=$!
     if ! wait "$ff"; then
@@ -264,10 +307,15 @@ if [ ${#failed[@]} -gt 0 ]; then
 fi
 declare -A formats=()
 for name in "${episodes[@]}"; do
-    formats[$(video_signature "$dir/$name")]=1
+    format=$(video_signature "$dir/$name")
+    formats[$format]+=" ${name%.mp4}"
 done
 if [ ${#formats[@]} -ne 1 ]; then
-    echo "the episodes still have ${#formats[@]} video formats; the merge will refuse them" >&2
+    echo "the episodes still have ${#formats[@]} video formats; the merge will refuse them:" >&2
+    for format in "${!formats[@]}"; do
+        read -ra names <<<"${formats[$format]}"
+        echo "  ${#names[@]}: ${names[*]:0:8}$([ ${#names[@]} -le 8 ] || echo ' ...')" >&2
+    done
     exit 1
 fi
 echo "all ${#episodes[@]} episodes now share one video format; re-run the download to merge them." >&2
