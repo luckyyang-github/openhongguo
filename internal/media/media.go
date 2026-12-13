@@ -7,6 +7,7 @@ package media
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,10 +17,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+// ErrCodecUnsupported reports that the installed ffmpeg lacks the decoder or
+// encoders needed to handle a media stream (for example bytevc2).
+var ErrCodecUnsupported = errors.New("codec is not supported by installed ffmpeg")
 
 // Launcher runs an installed player or downloads a stream URL.
 // Out and Err default to the process streams; Client defaults to a client
@@ -30,6 +37,12 @@ type Launcher struct {
 	Client *http.Client
 	// LookPath is exec.LookPath; tests replace it with a stub.
 	LookPath func(string) (string, error)
+
+	probeMu       sync.Mutex
+	probed        bool
+	probedPath    string
+	transcodeArgs []string
+	probeErr      error
 }
 
 // New returns the default launcher.
@@ -104,6 +117,10 @@ func (l *Launcher) Save(ctx context.Context, rawURL, path string) (int64, error)
 		_ = os.Remove(path)
 		return written, closeErr
 	}
+	if resp.ContentLength > 0 && written != resp.ContentLength {
+		_ = os.Remove(path)
+		return written, fmt.Errorf("download failed: received %d of %d bytes", written, resp.ContentLength)
+	}
 	return written, nil
 }
 
@@ -118,46 +135,239 @@ func (l *Launcher) Decrypt(ctx context.Context, src, audio, keyHex, path string,
 	if err != nil {
 		return 0, err
 	}
-	if strings.TrimSpace(path) == "" {
-		return 0, errors.New("decrypt path is empty")
+	if err := prepareOutputPath(path); err != nil {
+		return 0, err
 	}
+	ffmpeg, err := l.lookupFFmpeg()
+	if err != nil {
+		return 0, err
+	}
+	args := append(ffmpegArgs(src, audio, key, 0, limitSeconds, false, true),
+		"-c", "copy", "-movflags", "+faststart", "-f", "mp4", path)
+	size, msg, err := l.execFFmpegOutput(ctx, ffmpeg, args, path)
+	if err != nil {
+		if msg == "" {
+			return 0, err
+		}
+		if strings.Contains(msg, "Could not find tag for codec bvc2") {
+			return l.Transcode(ctx, src, audio, key, path, limitSeconds)
+		}
+		if strings.Contains(msg, "Could not find tag for codec none") {
+			return 0, fmt.Errorf("decrypt failed: %w: %s (for bytevc2, build ffmpeg with scripts/build-ffmpeg-bvc2.sh)", ErrCodecUnsupported, firstLine(msg))
+		}
+		return 0, fmt.Errorf("decrypt failed: %s", firstLine(msg))
+	}
+	return size, nil
+}
+
+// Transcode decodes a stream (including bytevc2) with optional CENC
+// decryption and writes a standard HEVC/H.264 MP4 keeping audio copied.
+func (l *Launcher) Transcode(ctx context.Context, src, audio, keyHex, path string, limitSeconds int) (int64, error) {
+	key := ""
+	if strings.TrimSpace(keyHex) != "" {
+		k, err := normalizeKey(keyHex)
+		if err != nil {
+			return 0, err
+		}
+		key = k
+	} else {
+		if err := validateMediaURL(src); err != nil {
+			return 0, err
+		}
+		if strings.TrimSpace(audio) != "" {
+			if err := validateMediaURL(audio); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if err := prepareOutputPath(path); err != nil {
+		return 0, err
+	}
+	ffmpeg, err := l.lookupFFmpeg()
+	if err != nil {
+		return 0, err
+	}
+	videoArgs, err := l.resolveTranscoder(ctx, ffmpeg)
+	if err != nil {
+		return 0, err
+	}
+	args := ffmpegArgs(src, audio, key, 0, limitSeconds, true, true)
+	args = append(args, "-fps_mode", "passthrough", "-c", "copy")
+	args = append(args, videoArgs...)
+	args = append(args, "-movflags", "+faststart", "-f", "mp4", path)
+	size, msg, err := l.execFFmpegOutput(ctx, ffmpeg, args, path)
+	if err != nil {
+		if msg == "" {
+			return 0, err
+		}
+		return 0, fmt.Errorf("transcode failed: %s", firstLine(msg))
+	}
+	return size, nil
+}
+
+func (l *Launcher) execFFmpegOutput(ctx context.Context, ffmpeg string, args []string, path string) (int64, string, error) {
+	cmd := exec.CommandContext(ctx, ffmpeg, args...)
+	var stderr bytes.Buffer
+	cmd.Stdout = orDiscard(l.Out)
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	msg := strings.TrimSpace(stderr.String())
+	if runErr != nil || msg != "" {
+		_ = os.Remove(path)
+		if msg == "" {
+			msg = runErr.Error()
+		}
+		return 0, msg, errors.New(firstLine(msg))
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, "", err
+	}
+	return info.Size(), "", nil
+}
+
+// CheckEpisode verifies that a downloaded MP4 file has a video stream whose
+// duration is not more than one second shorter than the whole-second catalog
+// duration. When expected <= 0 or ffprobe is not installed, it returns nil.
+func (l *Launcher) CheckEpisode(ctx context.Context, path string, expected time.Duration) error {
+	if expected <= 0 {
+		return nil
+	}
+	lookup := l.LookPath
+	if lookup == nil {
+		lookup = exec.LookPath
+	}
+	ffprobe, err := lookup("ffprobe")
+	if err != nil {
+		return nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	probe := exec.CommandContext(ctx, ffprobe, "-v", "error", "-protocol_whitelist", "file",
+		"-select_streams", "v:0", "-show_entries", "stream=duration",
+		"-of", "json", "-i", "./"+filepath.Base(abs))
+	probe.Dir = filepath.Dir(abs)
+	data, err := probe.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("ffprobe: %w %s", err, strings.TrimSpace(string(data)))
+	}
+	var info struct {
+		Streams []struct {
+			Duration string `json:"duration"`
+		} `json:"streams"`
+	}
+	if err := json.Unmarshal(data, &info); err != nil {
+		return fmt.Errorf("ffprobe: %w", err)
+	}
+	if len(info.Streams) == 0 {
+		return errors.New("no video stream found")
+	}
+	_, err = checkVideoDuration(info.Streams[0].Duration, expected)
+	return err
+}
+
+func prepareOutputPath(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("decrypt path is empty")
+	}
+	if _, err := os.Stat(path); err == nil {
+		return errors.New("output file already exists")
+	}
+	return nil
+}
+
+func (l *Launcher) lookupFFmpeg() (string, error) {
 	lookup := l.LookPath
 	if lookup == nil {
 		lookup = exec.LookPath
 	}
 	ffmpeg, err := lookup("ffmpeg")
 	if err != nil {
-		return 0, errors.New("ffmpeg is not installed; it is required to decrypt cenc-aes-ctr media")
+		return "", errors.New("ffmpeg is not installed; it is required to decrypt cenc-aes-ctr media")
 	}
-	if _, err := os.Stat(path); err == nil {
-		return 0, errors.New("output file already exists")
+	return ffmpeg, nil
+}
+
+func (l *Launcher) resolveTranscoder(ctx context.Context, ffmpeg string) ([]string, error) {
+	l.probeMu.Lock()
+	defer l.probeMu.Unlock()
+	if l.probed && l.probedPath == ffmpeg {
+		return slices.Clone(l.transcodeArgs), l.probeErr
 	}
-	args := append(ffmpegInputArgs(src, audio, key, 0, limitSeconds),
-		"-c", "copy", "-movflags", "+faststart", "-f", "mp4", path)
-	cmd := exec.CommandContext(ctx, ffmpeg, args...)
-	var stderr bytes.Buffer
-	cmd.Stdout = orDiscard(l.Out)
-	cmd.Stderr = &stderr
-	if runErr := cmd.Run(); runErr != nil {
-		_ = os.Remove(path)
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = runErr.Error()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	decOut, decErr := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-decoders").Output()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var chosen []string
+	var probeErr error
+	nvencArgs := []string{
+		"-c:v", "hevc_nvenc", "-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", "24", "-b:v", "0",
+		"-multipass", "fullres", "-rc-lookahead", "32", "-spatial-aq", "1", "-temporal-aq", "1",
+		"-bf", "3", "-b_ref_mode", "middle", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+	}
+	nvencProbeArgs := append([]string{"-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=s=256x256:d=0.1"}, nvencArgs...)
+	nvencProbeArgs = append(nvencProbeArgs, "-f", "null", "-")
+	switch {
+	case decErr != nil || !hasFFmpegWord(string(decOut), "bvc2"):
+		probeErr = fmt.Errorf("%w: bytevc2 stream requires ffmpeg built with bvc2 decoder (run scripts/build-ffmpeg-bvc2.sh)", ErrCodecUnsupported)
+	case exec.CommandContext(ctx, ffmpeg, nvencProbeArgs...).Run() == nil:
+		chosen = nvencArgs
+	default:
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		return 0, fmt.Errorf("decrypt failed: %s", firstLine(msg))
+		encOut, encErr := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-encoders").Output()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		switch {
+		case encErr == nil && hasFFmpegWord(string(encOut), "libx265"):
+			chosen = []string{"-c:v", "libx265", "-preset", "medium", "-crf", "24", "-pix_fmt", "yuv420p", "-tag:v", "hvc1", "-x265-params", "log-level=error"}
+		case encErr == nil && hasFFmpegWord(string(encOut), "libx264"):
+			chosen = []string{"-c:v", "libx264", "-preset", "medium", "-crf", "22", "-pix_fmt", "yuv420p"}
+		default:
+			probeErr = fmt.Errorf("%w: ffmpeg has no usable HEVC or H.264 encoder", ErrCodecUnsupported)
+		}
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0, err
+
+	l.probed = true
+	l.probedPath = ffmpeg
+	l.transcodeArgs = chosen
+	l.probeErr = probeErr
+	return slices.Clone(chosen), probeErr
+}
+
+func hasFFmpegWord(output, word string) bool {
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if (len(fields) >= 2 && fields[1] == word) || (len(fields) == 1 && fields[0] == word) {
+			return true
+		}
 	}
-	return info.Size(), nil
+	return false
 }
 
 // ffmpegInputArgs reads src (and a separate audio track, if any) from
 // startSeconds on, decrypting both with key when it is set, and maps the
 // streams to keep.
 func ffmpegInputArgs(src, audio, key string, startSeconds, limitSeconds int) []string {
-	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y"}
+	return ffmpegArgs(src, audio, key, startSeconds, limitSeconds, false, false)
+}
+
+func ffmpegArgs(src, audio, key string, startSeconds, limitSeconds int, singleAV, failOnError bool) []string {
+	args := []string{"-hide_banner", "-loglevel", "error"}
+	if failOnError {
+		// Force ffmpeg to exit non-zero on premature HTTP EOF or demux I/O errors
+		// instead of finalizing a truncated MP4 with exit status 0.
+		args = append(args, "-xerror")
+	}
+	args = append(args, "-nostdin", "-y")
 	input := func(url string) {
 		if startSeconds > 0 {
 			args = append(args, "-ss", strconv.Itoa(startSeconds))
@@ -168,11 +378,14 @@ func ffmpegInputArgs(src, audio, key string, startSeconds, limitSeconds int) []s
 		args = append(args, "-i", url)
 	}
 	input(src)
-	if track := strings.TrimSpace(audio); track != "" {
+	switch {
+	case strings.TrimSpace(audio) != "":
 		// A segmented title carries its audio as a separate protected track.
-		input(track)
+		input(strings.TrimSpace(audio))
 		args = append(args, "-map", "0:v:0", "-map", "1:a:0")
-	} else {
+	case singleAV:
+		args = append(args, "-map", "0:v:0", "-map", "0:a?")
+	default:
 		args = append(args, "-map", "0")
 	}
 	if limitSeconds > 0 {

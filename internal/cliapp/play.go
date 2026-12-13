@@ -277,13 +277,16 @@ func playResolved(ctx context.Context, d Dependencies, episode model.Episode, pl
 	}
 	if f.download != "" {
 		written, err := withBackup(ctx, d, stream, func(url string) (int64, error) {
-			return saveStream(ctx, d, url, playback.AudioURL, key, playback.Protected, f.download, f.preview)
+			return saveStream(ctx, d, stream.Codec, url, playback.AudioURL, key, playback.Protected, f.download, f.preview)
 		})
 		if err != nil {
 			return media.Result{}, err
 		}
 		fmt.Fprintf(d.Stdout, "%s\t%d\t%s\n", f.download, written, streamName(stream))
 		return media.Result{}, nil
+	}
+	if isByteVC2(stream.Codec) && !f.autoplay {
+		return media.Result{}, playFromTempFile(ctx, d, stream, playback.AudioURL, key, f)
 	}
 	req := media.Request{
 		URL: stream.URL, Audio: playback.AudioURL, Key: key, Player: f.player,
@@ -308,15 +311,23 @@ func playResolved(ctx context.Context, d Dependencies, episode model.Episode, pl
 func withBackup(ctx context.Context, d Dependencies, stream model.Stream, op func(url string) (int64, error)) (int64, error) {
 	n, err := op(stream.URL)
 	if err == nil || stream.BackupURL == "" || stream.BackupURL == stream.URL || ctx.Err() != nil ||
-		errors.Is(err, media.ErrStopped) || errors.Is(err, media.ErrNeedsFile) || errors.Is(err, errUsage) {
+		errors.Is(err, media.ErrStopped) || errors.Is(err, media.ErrNeedsFile) || errors.Is(err, errUsage) ||
+		errors.Is(err, media.ErrCodecUnsupported) {
 		return n, err
 	}
 	fmt.Fprintf(d.Stderr, "ohg: %v; retrying the backup URL\n", err)
 	return op(stream.BackupURL)
 }
 
-// saveStream writes one stream to path, decrypting a protected one.
-func saveStream(ctx context.Context, d Dependencies, url, audio, key string, protected bool, path string, limit int) (int64, error) {
+func isByteVC2(codec string) bool {
+	return strings.EqualFold(strings.TrimSpace(codec), "bytevc2")
+}
+
+// saveStream writes one stream to path, decrypting or transcoding a protected/bytevc2 one.
+func saveStream(ctx context.Context, d Dependencies, codec, url, audio, key string, protected bool, path string, limit int) (int64, error) {
+	if isByteVC2(codec) {
+		return d.Media.Transcode(ctx, url, audio, key, path, limit)
+	}
 	if protected {
 		return d.Media.Decrypt(ctx, url, audio, key, path, limit)
 	}
@@ -337,6 +348,9 @@ func playFromTempFile(ctx context.Context, d Dependencies, stream model.Stream, 
 		return err
 	}
 	if _, err := withBackup(ctx, d, stream, func(url string) (int64, error) {
+		if isByteVC2(stream.Codec) {
+			return d.Media.Transcode(ctx, url, audio, key, target, f.preview)
+		}
 		return d.Media.Decrypt(ctx, url, audio, key, target, f.preview)
 	}); err != nil {
 		return err

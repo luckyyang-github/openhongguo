@@ -1,0 +1,839 @@
+//go:build !windows
+
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/beilunyang/openhongguo/internal/protocol"
+)
+
+func TestMain(m *testing.M) {
+	if os.Getenv("OHG_TEST_HELPER") == "1" {
+		os.Exit(run())
+	}
+	os.Exit(m.Run())
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+}
+
+func writeExecutable(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func makeStubBinDir(t *testing.T) string {
+	t.Helper()
+	binDir := filepath.Join(t.TempDir(), "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		writeExecutable(t, filepath.Join(binDir, tool), "#!/usr/bin/env bash\nexit 0\n")
+	}
+	return binDir
+}
+
+func envWithOverrides(overrides map[string]string) []string {
+	merged := make(map[string]string)
+	for _, kv := range os.Environ() {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok {
+			merged[k] = v
+		}
+	}
+	// Clear wrapper configuration inherited from the developer's environment so tests stay deterministic.
+	for _, key := range []string{
+		"OHG", "REENCODE", "MAX_ATTEMPTS", "RETRY_DELAY", "MAX_DELAY",
+		"RETRY_FOR", "KEEP_PROXY", "KEEP_EPISODES", "CQ", "JOBS", "SIZE",
+	} {
+		delete(merged, key)
+	}
+	for k, v := range overrides {
+		merged[k] = v
+	}
+	out := make([]string, 0, len(merged))
+	for k, v := range merged {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+func TestDownloadSeriesAutoReencodesIncompatibleEpisodes(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash is not installed")
+	}
+	scriptPath, err := filepath.Abs("../../scripts/download-series.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubBin := makeStubBinDir(t)
+	basePath := stubBin + string(os.PathListSeparator) + os.Getenv("PATH")
+
+	t.Run("reencodes resolved title dir without --dir and merges immediately", func(t *testing.T) {
+		workDir := t.TempDir()
+		stateDir := t.TempDir()
+		ohgPath := filepath.Join(stateDir, "stub-ohg")
+		reencodePath := filepath.Join(stateDir, "stub-reencode")
+		countFile := filepath.Join(stateDir, "ohg-count")
+		markerFile := filepath.Join(stateDir, "reencoded")
+		argLog := filepath.Join(stateDir, "reencode-args.txt")
+
+		writeExecutable(t, ohgPath, fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+count=0
+[ -f %s ] && count=$(cat %s)
+count=$((count + 1))
+printf '%%s' "$count" > %s
+epdir="某剧 [第一部]/第7季"
+if [ "$count" -eq 1 ]; then
+    mkdir -p "$epdir"
+    : > "$epdir/第001集.mp4"
+    : > "$epdir/第002集.mp4"
+    printf '1\t%%s/第001集.mp4\t1024\n' "$epdir"
+    printf '2\t%%s/第002集.mp4\texists\n' "$epdir"
+    echo "ohg: cannot stream-copy 第001集.mp4 and 第002集.mp4: their stream formats differ" >&2
+    exit 1
+fi
+[ -f %s ] || { echo "round 2 called before reencode" >&2; exit 9; }
+: > "某剧 [第一部]/第7季.mp4"
+printf 'merged\t某剧 [第一部]/第7季.mp4\t2 episodes\n'
+`, shellSingleQuote(countFile), shellSingleQuote(countFile), shellSingleQuote(countFile), shellSingleQuote(markerFile)))
+
+		writeExecutable(t, reencodePath, fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+printf '%%s\n' "$1" >> %s
+[ "$1" = "某剧 [第一部]/第7季" ] || { echo "unexpected dir: $1" >&2; exit 2; }
+touch %s
+`, shellSingleQuote(argLog), shellSingleQuote(markerFile)))
+
+		start := time.Now()
+		cmd := exec.Command("bash", scriptPath, "7684198070774402110", "第7季")
+		cmd.Dir = workDir
+		cmd.Env = envWithOverrides(map[string]string{
+			"PATH":        basePath,
+			"OHG":         ohgPath,
+			"REENCODE":    reencodePath,
+			"RETRY_DELAY": "60",
+		})
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("download-series.sh failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+		}
+		if elapsed := time.Since(start); elapsed >= 5*time.Second {
+			t.Fatalf("expected immediate retry without backoff sleep, took %s", elapsed)
+		}
+		gotArgs, err := os.ReadFile(argLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotArgs) != "某剧 [第一部]/第7季\n" {
+			t.Fatalf("reencode args = %q, want single %q", gotArgs, "某剧 [第一部]/第7季\n")
+		}
+		for _, want := range []string{
+			"1\t某剧 [第一部]/第7季/第001集.mp4\t1024",
+			"merged\t某剧 [第一部]/第7季.mp4\t2 episodes",
+		} {
+			if !strings.Contains(stdout.String(), want) {
+				t.Fatalf("stdout missing %q:\n%s", want, stdout.String())
+			}
+		}
+	})
+
+	t.Run("handles dash-prefixed --dir and merged chunk stdout lines", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			dirFlag string
+			args    []string
+			stdout1 string
+		}{
+			{
+				name:    "stdout after merged chunk line",
+				dirFlag: "-out",
+				args:    []string{"7684198070774402110", "第7季", "--dir", "-out"},
+				stdout1: "merged\t-out/第7季_第001-150集.mp4\texists\n151\t-out/第7季/第151集.mp4\texists\n",
+			},
+			{
+				name:    "empty stdout falls back to --dir before --",
+				dirFlag: "-fallback",
+				args:    []string{"7684198070774402110", "第7季.mp4", "--dir", "-fallback", "--", "--dir", "wrong"},
+				stdout1: "",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				workDir := t.TempDir()
+				stateDir := t.TempDir()
+				ohgPath := filepath.Join(stateDir, "stub-ohg")
+				reencodePath := filepath.Join(stateDir, "stub-reencode")
+				countFile := filepath.Join(stateDir, "ohg-count")
+				argLog := filepath.Join(stateDir, "reencode-args.txt")
+
+				epDir := filepath.Join(workDir, tc.dirFlag, "第7季")
+				if err := os.MkdirAll(epDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(epDir, "第151集.mp4"), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				writeExecutable(t, ohgPath, fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+count=0
+[ -f %s ] && count=$(cat %s)
+count=$((count + 1))
+printf '%%s' "$count" > %s
+if [ "$count" -eq 1 ]; then
+    printf %%b %s
+    echo "ohg: cannot stream-copy 第151集.mp4 and 第152集.mp4: their stream formats differ" >&2
+    exit 1
+fi
+exit 0
+`, shellSingleQuote(countFile), shellSingleQuote(countFile), shellSingleQuote(countFile), shellSingleQuote(tc.stdout1)))
+
+				wantArg := "./" + tc.dirFlag + "/第7季"
+				writeExecutable(t, reencodePath, fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+printf '%%s\n' "$1" >> %s
+[ "$1" = %s ] || { echo "unexpected dir: $1" >&2; exit 2; }
+`, shellSingleQuote(argLog), shellSingleQuote(wantArg)))
+
+				cmdArgs := append([]string{scriptPath}, tc.args...)
+				cmd := exec.Command("bash", cmdArgs...)
+				cmd.Dir = workDir
+				cmd.Env = envWithOverrides(map[string]string{
+					"PATH":     basePath,
+					"OHG":      ohgPath,
+					"REENCODE": reencodePath,
+				})
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout = &stdout
+				cmd.Stderr = &stderr
+				if err := cmd.Run(); err != nil {
+					t.Fatalf("download-series.sh failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+				}
+				gotArgs, err := os.ReadFile(argLog)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(gotArgs) != wantArg+"\n" {
+					t.Fatalf("reencode args = %q, want %q", gotArgs, wantArg+"\n")
+				}
+			})
+		}
+	})
+
+	t.Run("stops without infinite loop if stream-copy still fails after re-encode", func(t *testing.T) {
+		workDir := t.TempDir()
+		stateDir := t.TempDir()
+		ohgPath := filepath.Join(stateDir, "stub-ohg")
+		reencodePath := filepath.Join(stateDir, "stub-reencode")
+		ohgCountFile := filepath.Join(stateDir, "ohg-count")
+		reencodeCountFile := filepath.Join(stateDir, "reencode-count")
+
+		writeExecutable(t, ohgPath, fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+count=0
+[ -f %s ] && count=$(cat %s)
+count=$((count + 1))
+printf '%%s' "$count" > %s
+mkdir -p out/第7季
+: > out/第7季/第001集.mp4
+printf '1\tout/第7季/第001集.mp4\texists\n'
+echo "ohg: cannot stream-copy 第001集.mp4 and 第002集.mp4: their stream formats differ" >&2
+exit 1
+`, shellSingleQuote(ohgCountFile), shellSingleQuote(ohgCountFile), shellSingleQuote(ohgCountFile)))
+
+		writeExecutable(t, reencodePath, fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+count=0
+[ -f %s ] && count=$(cat %s)
+count=$((count + 1))
+printf '%%s' "$count" > %s
+`, shellSingleQuote(reencodeCountFile), shellSingleQuote(reencodeCountFile), shellSingleQuote(reencodeCountFile)))
+
+		cmd := exec.Command("bash", scriptPath, "7684198070774402110", "第7季", "--dir", "out")
+		cmd.Dir = workDir
+		cmd.Env = envWithOverrides(map[string]string{
+			"PATH":     basePath,
+			"OHG":      ohgPath,
+			"REENCODE": reencodePath,
+		})
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("expected exit 1, got err=%v\nstderr:\n%s", err, stderr.String())
+		}
+		if got, _ := os.ReadFile(reencodeCountFile); string(got) != "1" {
+			t.Fatalf("reencode count = %q, want 1", got)
+		}
+		if got, _ := os.ReadFile(ohgCountFile); string(got) != "2" {
+			t.Fatalf("ohg count = %q, want 2", got)
+		}
+		if !strings.Contains(stderr.String(), "still cannot stream-copy after re-encoding") {
+			t.Fatalf("stderr missing loop-guard message:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("propagates non-zero exit when re-encode fails", func(t *testing.T) {
+		workDir := t.TempDir()
+		stateDir := t.TempDir()
+		ohgPath := filepath.Join(stateDir, "stub-ohg")
+		reencodePath := filepath.Join(stateDir, "stub-reencode")
+		ohgCountFile := filepath.Join(stateDir, "ohg-count")
+
+		writeExecutable(t, ohgPath, fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+count=0
+[ -f %s ] && count=$(cat %s)
+count=$((count + 1))
+printf '%%s' "$count" > %s
+mkdir -p out/第7季
+: > out/第7季/第001集.mp4
+printf '1\tout/第7季/第001集.mp4\texists\n'
+echo "ohg: cannot stream-copy 第001集.mp4 and 第002集.mp4: their stream formats differ" >&2
+exit 1
+`, shellSingleQuote(ohgCountFile), shellSingleQuote(ohgCountFile), shellSingleQuote(ohgCountFile)))
+
+		writeExecutable(t, reencodePath, `#!/usr/bin/env bash
+echo "hevc_nvenc is not usable" >&2
+exit 1
+`)
+
+		cmd := exec.Command("bash", scriptPath, "7684198070774402110", "第7季", "--dir", "out")
+		cmd.Dir = workDir
+		cmd.Env = envWithOverrides(map[string]string{
+			"PATH":     basePath,
+			"OHG":      ohgPath,
+			"REENCODE": reencodePath,
+		})
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("expected exit 1, got err=%v\nstderr:\n%s", err, stderr.String())
+		}
+		if got, _ := os.ReadFile(ohgCountFile); string(got) != "1" {
+			t.Fatalf("ohg count = %q, want 1", got)
+		}
+		if !strings.Contains(stderr.String(), "re-encode failed (exit 1)") {
+			t.Fatalf("stderr missing re-encode failure message:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("forwards SIGTERM to running re-encode and cleans up", func(t *testing.T) {
+		workDir := t.TempDir()
+		stateDir := t.TempDir()
+		ohgPath := filepath.Join(stateDir, "stub-ohg")
+		reencodePath := filepath.Join(stateDir, "stub-reencode")
+		startedFile := filepath.Join(stateDir, "started")
+		cleanedFile := filepath.Join(stateDir, "cleaned")
+
+		writeExecutable(t, ohgPath, `#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p out/第7季
+: > out/第7季/第001集.mp4
+printf '1\tout/第7季/第001集.mp4\texists\n'
+echo "ohg: cannot stream-copy 第001集.mp4 and 第002集.mp4: their stream formats differ" >&2
+exit 1
+`)
+
+		writeExecutable(t, reencodePath, fmt.Sprintf(`#!/usr/bin/env bash
+set -uo pipefail
+sleep_pid=
+on_term() {
+    [ -n "$sleep_pid" ] && kill -TERM "$sleep_pid" 2>/dev/null && wait "$sleep_pid" 2>/dev/null
+    touch %s
+    exit 130
+}
+trap on_term INT TERM
+touch %s
+sleep 30 &
+sleep_pid=$!
+wait "$sleep_pid"
+`, shellSingleQuote(cleanedFile), shellSingleQuote(startedFile)))
+
+		cmd := exec.Command("bash", scriptPath, "7684198070774402110", "第7季", "--dir", "out")
+		cmd.Dir = workDir
+		cmd.Env = envWithOverrides(map[string]string{
+			"PATH":     basePath,
+			"OHG":      ohgPath,
+			"REENCODE": reencodePath,
+		})
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(startedFile); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				t.Fatalf("timed out waiting for re-encode to start\nstderr:\n%s", stderr.String())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatal(err)
+		}
+
+		waitCh := make(chan error, 1)
+		go func() { waitCh <- cmd.Wait() }()
+		var waitErr error
+		select {
+		case waitErr = <-waitCh:
+		case <-time.After(5 * time.Second):
+			_ = cmd.Process.Kill()
+			<-waitCh
+			t.Fatalf("timed out waiting for download-series.sh to exit after SIGTERM\nstderr:\n%s", stderr.String())
+		}
+
+		var exitErr *exec.ExitError
+		if !errors.As(waitErr, &exitErr) || exitErr.ExitCode() != 130 {
+			t.Fatalf("expected exit 130 after SIGTERM, got err=%v\nstderr:\n%s", waitErr, stderr.String())
+		}
+		if _, err := os.Stat(cleanedFile); err != nil {
+			t.Fatalf("expected re-encode cleanup marker %s: %v\nstderr:\n%s", cleanedFile, err, stderr.String())
+		}
+	})
+
+	t.Run("respects MAX_ATTEMPTS=1 instead of triggering auto re-encode round", func(t *testing.T) {
+		workDir := t.TempDir()
+		stateDir := t.TempDir()
+		ohgPath := filepath.Join(stateDir, "stub-ohg")
+		reencodePath := filepath.Join(stateDir, "stub-reencode")
+		reencodeCalled := filepath.Join(stateDir, "reencoded")
+
+		writeExecutable(t, ohgPath, `#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p out/第7季
+: > out/第7季/第001集.mp4
+printf '1\tout/第7季/第001集.mp4\texists\n'
+echo "ohg: cannot stream-copy 第001集.mp4 and 第002集.mp4: their stream formats differ" >&2
+exit 1
+`)
+		writeExecutable(t, reencodePath, fmt.Sprintf(`#!/usr/bin/env bash
+touch %s
+`, shellSingleQuote(reencodeCalled)))
+
+		cmd := exec.Command("bash", scriptPath, "7684198070774402110", "第7季", "--dir", "out")
+		cmd.Dir = workDir
+		cmd.Env = envWithOverrides(map[string]string{
+			"PATH":         basePath,
+			"OHG":          ohgPath,
+			"REENCODE":     reencodePath,
+			"MAX_ATTEMPTS": "1",
+		})
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("expected exit 1, got err=%v\nstderr:\n%s", err, stderr.String())
+		}
+		if _, err := os.Stat(reencodeCalled); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("reencode ran despite MAX_ATTEMPTS=1")
+		}
+		if !strings.Contains(stderr.String(), "giving up after 1 round(s)") {
+			t.Fatalf("stderr missing max attempts message:\n%s", stderr.String())
+		}
+	})
+}
+
+func TestDownloadSeriesAutoReencodesEndToEndGPU(t *testing.T) {
+	for _, tool := range []string{"bash", "ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not installed", tool)
+		}
+	}
+	probe := exec.Command("ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=s=256x256:d=0.2", "-c:v", "hevc_nvenc", "-f", "null", "-")
+	if out, err := probe.CombinedOutput(); err != nil {
+		t.Skipf("hevc_nvenc is not usable: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	scriptPath, err := filepath.Abs("../../scripts/download-series.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerResp, err := os.ReadFile("../../testdata/protocol/register-response.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clipsDir := t.TempDir()
+	ep1Clip := filepath.Join(clipsDir, "ep1.mp4")
+	ep2Clip := filepath.Join(clipsDir, "ep2.mp4")
+	genClip := func(outPath, size, rate, sampleRate string) {
+		t.Helper()
+		cmd := exec.Command("ffmpeg", "-v", "error", "-nostdin", "-y",
+			"-f", "lavfi", "-i", fmt.Sprintf("color=c=blue:s=%s:r=%s:d=1", size, rate),
+			"-f", "lavfi", "-i", fmt.Sprintf("sine=d=1.02:sample_rate=%s", sampleRate),
+			"-c:v", "hevc_nvenc", "-tag:v", "hvc1", "-c:a", "aac", outPath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("generate clip %s: %v\n%s", outPath, err, out)
+		}
+	}
+	genClip(ep1Clip, "256x256", "25", "44100")
+	genClip(ep2Clip, "256x258", "30", "48000")
+
+	ep1Bytes, err := os.ReadFile(ep1Clip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep2Bytes, err := os.ReadFile(ep2Clip)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		seriesID    = "7100000000000101"
+		seriesTitle = "Fixture Mixed Masters"
+		ep1ID       = "7100000000000201"
+		ep2ID       = "7100000000000202"
+	)
+
+	seriesResp, err := json.Marshal(map[string]any{
+		"code":    0,
+		"message": "ok",
+		"data": map[string]any{
+			"video_data": map[string]any{
+				"series_id":      7100000000000101,
+				"series_id_str":  seriesID,
+				"series_title":   seriesTitle,
+				"episode_cnt":    2,
+				"content_type":   1,
+				"video_platform": 3,
+				"video_list": []map[string]any{
+					{
+						"vid":          ep1ID,
+						"vid_index":    1,
+						"title":        "Episode One",
+						"duration":     1,
+						"series_id":    seriesID,
+						"disable_play": false,
+					},
+					{
+						"vid":          ep2ID,
+						"vid_index":    2,
+						"title":        "Episode Two",
+						"duration":     1,
+						"series_id":    seriesID,
+						"disable_play": false,
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case protocol.PathRegister:
+			http.SetCookie(w, &http.Cookie{Name: "ttreq", Value: "fixture-ticket", Path: "/"})
+			_, _ = w.Write(registerResp)
+		case protocol.PathSeries:
+			_, _ = w.Write(seriesResp)
+		case protocol.PathPlaybackV5, protocol.PathPlayback:
+			var reader io.Reader = r.Body
+			if r.Header.Get("Content-Encoding") == "gzip" {
+				zr, err := gzip.NewReader(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				defer zr.Close()
+				reader = zr
+			}
+			body, err := io.ReadAll(reader)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var streamURL string
+			switch {
+			case bytes.Contains(body, []byte(ep1ID)):
+				streamURL = server.URL + "/ep1.mp4"
+			case bytes.Contains(body, []byte(ep2ID)):
+				streamURL = server.URL + "/ep2.mp4"
+			default:
+				http.Error(w, "unknown episode", http.StatusNotFound)
+				return
+			}
+			modelJSON, _ := json.Marshal(map[string]any{
+				"status":         10,
+				"video_id":       "v-mixed-fixture",
+				"media_type":     "video",
+				"video_duration": 1.0,
+				"url_expire":     1893456000,
+				"video_list": []map[string]any{
+					{
+						"main_url": streamURL,
+						"video_meta": map[string]any{
+							"definition": "1080p",
+							"codec_type": "bytevc1",
+							"vwidth":     256,
+							"vheight":    256,
+							"bitrate":    1000000,
+							"size":       100000,
+						},
+					},
+				},
+			})
+			resp, _ := json.Marshal(map[string]any{
+				"code":    0,
+				"message": "ok",
+				"data": map[string]any{
+					"video_model": string(modelJSON),
+				},
+			})
+			_, _ = w.Write(resp)
+		case "/ep1.mp4":
+			http.ServeFile(w, r, ep1Clip)
+		case "/ep2.mp4":
+			http.ServeFile(w, r, ep2Clip)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ohgWrapper := filepath.Join(t.TempDir(), "ohg")
+	writeExecutable(t, ohgWrapper, fmt.Sprintf("#!/usr/bin/env sh\nOHG_TEST_HELPER=1 exec %s \"$@\"\n", shellSingleQuote(exe)))
+
+	workDir := t.TempDir()
+	configDir := t.TempDir()
+	cmd := exec.Command("bash", scriptPath, seriesID, "第1季")
+	cmd.Dir = workDir
+	cmd.Env = envWithOverrides(map[string]string{
+		"OHG":                 ohgWrapper,
+		"OHG_API_ORIGIN":      server.URL,
+		"OHG_REGISTER_ORIGIN": server.URL,
+		"OHG_SIGNER_URL":      "",
+		"OHG_CONFIG_DIR":      configDir,
+		"JOBS":                "2",
+	})
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("end-to-end download-series.sh failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+
+	for _, want := range []string{
+		"cannot stream-copy",
+		"re-encoding Fixture Mixed Masters/第1季",
+		"done in 2 round(s)",
+	} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("stderr missing %q:\n%s", want, stderr.String())
+		}
+	}
+
+	mergedPath := filepath.Join(workDir, seriesTitle, "第1季.mp4")
+	if info, err := os.Stat(mergedPath); err != nil || info.Size() == 0 {
+		t.Fatalf("merged file %s: %v", mergedPath, err)
+	}
+	videoDecodeCmd := exec.Command("ffmpeg", "-v", "error", "-nostdin", "-i", mergedPath, "-map", "0:v:0", "-fps_mode", "passthrough", "-f", "framemd5", "-")
+	var videoErr bytes.Buffer
+	videoDecodeCmd.Stderr = &videoErr
+	videoOut, err := videoDecodeCmd.Output()
+	if err != nil || len(bytes.TrimSpace(videoErr.Bytes())) != 0 {
+		t.Fatalf("decode merged video failed: err=%v, stderr=%s", err, videoErr.String())
+	}
+	decodedFrames := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(videoOut)), "\n") {
+		if line != "" && !strings.HasPrefix(line, "#") {
+			decodedFrames++
+		}
+	}
+	if decodedFrames != 55 {
+		t.Fatalf("decoded %d video frames, want 55 (25 + 30)", decodedFrames)
+	}
+	audioDecodeCmd := exec.Command("ffmpeg", "-v", "error", "-nostdin", "-i", mergedPath, "-map", "0:a:0", "-ac", "1", "-f", "s16le", "-")
+	var audioErr bytes.Buffer
+	audioDecodeCmd.Stderr = &audioErr
+	audioOut, err := audioDecodeCmd.Output()
+	if err != nil || len(bytes.TrimSpace(audioErr.Bytes())) != 0 || len(audioOut) == 0 {
+		t.Fatalf("decode merged audio failed: err=%v, pcmBytes=%d, stderr=%s", err, len(audioOut), audioErr.String())
+	}
+	probeOut, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "stream=width,height,duration", "-of", "csv=p=0", mergedPath).Output()
+	if err != nil {
+		t.Fatalf("ffprobe merged file: %v", err)
+	}
+	fields := strings.Split(strings.TrimSpace(string(probeOut)), ",")
+	if len(fields) != 3 || fields[0] != "256" || fields[1] != "256" {
+		t.Fatalf("unexpected merged video probe %q", strings.TrimSpace(string(probeOut)))
+	}
+	dur, err := strconv.ParseFloat(fields[2], 64)
+	if err != nil || dur < 1.9 || dur > 2.1 {
+		t.Fatalf("unexpected merged video duration %q", fields[2])
+	}
+
+	episodeDir := filepath.Join(workDir, seriesTitle, "第1季")
+	for _, name := range []string{"第001集.mp4", "第002集.mp4"} {
+		if _, err := os.Stat(filepath.Join(episodeDir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s to be deleted after verified merge, stat err=%v", name, err)
+		}
+	}
+	for name, wantBytes := range map[string][]byte{
+		"第001集.mp4": ep1Bytes,
+		"第002集.mp4": ep2Bytes,
+	} {
+		gotBytes, err := os.ReadFile(filepath.Join(episodeDir, "originals", name))
+		if err != nil {
+			t.Fatalf("read original %s: %v", name, err)
+		}
+		if !bytes.Equal(gotBytes, wantBytes) {
+			t.Fatalf("original %s bytes differ (got %d, want %d)", name, len(gotBytes), len(wantBytes))
+		}
+	}
+}
+
+func TestDownloadSeriesRetriesDownloadDurationFailureButStopsOnMergeError(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash is not installed")
+	}
+	scriptPath, err := filepath.Abs("../../scripts/download-series.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubBin := makeStubBinDir(t)
+	basePath := stubBin + string(os.PathListSeparator) + os.Getenv("PATH")
+
+	t.Run("retries transient download duration failure across rounds", func(t *testing.T) {
+		workDir := t.TempDir()
+		stateDir := t.TempDir()
+		ohgPath := filepath.Join(stateDir, "stub-ohg")
+		countFile := filepath.Join(stateDir, "ohg-count")
+
+		writeExecutable(t, ohgPath, fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+count=0
+[ -f %s ] && count=$(cat %s)
+count=$((count + 1))
+printf '%%s' "$count" > %s
+if [ "$count" -eq 1 ]; then
+    echo "ohg: video duration 10s, shorter than catalog duration 59s; retrying the backup URL" >&2
+    echo "ohg: episode 16: video duration 10s, shorter than catalog duration 59s" >&2
+    echo "ohg: 1 of 339 episodes failed; missing episodes: 16" >&2
+    exit 1
+fi
+printf 'merged\tout/第9季.mp4\t339 episodes\n'
+`, shellSingleQuote(countFile), shellSingleQuote(countFile), shellSingleQuote(countFile)))
+
+		cmd := exec.Command("bash", scriptPath, "7704166717769190424", "第9季", "--dir", "out")
+		cmd.Dir = workDir
+		cmd.Env = envWithOverrides(map[string]string{
+			"PATH":        basePath,
+			"OHG":         ohgPath,
+			"RETRY_DELAY": "1",
+		})
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("download-series.sh failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+		}
+		if got, _ := os.ReadFile(countFile); string(got) != "2" {
+			t.Fatalf("ohg count = %q, want 2", got)
+		}
+		if !strings.Contains(stderr.String(), "done in 2 round(s)") {
+			t.Fatalf("stderr missing round 2 completion:\n%s", stderr.String())
+		}
+	})
+
+	for _, tc := range []struct {
+		name       string
+		errLine    string
+		wantNotice string
+	}{
+		{
+			name:       "stops on disk merge duration error",
+			errLine:    "ohg: 第016集.mp4: video duration 57s, shorter than catalog duration 59s",
+			wantNotice: "merge step failed on files already on disk",
+		},
+		{
+			name:       "stops on fatal missing bvc2 decoder",
+			errLine:    "ohg: episode 16: decrypt failed: codec is not supported by installed ffmpeg: bytevc2 stream requires ffmpeg built with bvc2 decoder",
+			wantNotice: "download failed on a local file, codec, or catalog entry that retrying cannot fix",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := t.TempDir()
+			stateDir := t.TempDir()
+			ohgPath := filepath.Join(stateDir, "stub-ohg")
+			countFile := filepath.Join(stateDir, "ohg-count")
+
+			writeExecutable(t, ohgPath, fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+count=0
+[ -f %s ] && count=$(cat %s)
+count=$((count + 1))
+printf '%%s' "$count" > %s
+echo %s >&2
+exit 1
+`, shellSingleQuote(countFile), shellSingleQuote(countFile), shellSingleQuote(countFile), shellSingleQuote(tc.errLine)))
+
+			cmd := exec.Command("bash", scriptPath, "7704166717769190424", "第9季", "--dir", "out")
+			cmd.Dir = workDir
+			cmd.Env = envWithOverrides(map[string]string{
+				"PATH":         basePath,
+				"OHG":          ohgPath,
+				"RETRY_DELAY":  "1",
+				"MAX_ATTEMPTS": "2",
+			})
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("expected exit 1, got err=%v\nstderr:\n%s", err, stderr.String())
+			}
+			if got, _ := os.ReadFile(countFile); string(got) != "1" {
+				t.Fatalf("ohg count = %q, want 1 (should not retry)", got)
+			}
+			if !strings.Contains(stderr.String(), tc.wantNotice) {
+				t.Fatalf("stderr missing %q:\n%s", tc.wantNotice, stderr.String())
+			}
+		})
+	}
+}

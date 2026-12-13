@@ -168,7 +168,7 @@ func cmdDownload(ctx context.Context, args []string, d Dependencies) error {
 	if err := downloadEpisodes(ctx, d, downloads, f.jobs, f.quality, f.retryFor, time.Minute); err != nil {
 		return err
 	}
-	for _, part := range parts {
+	for i, part := range parts {
 		merged := files[part.start:part.end]
 		concat := media.Concat
 		if f.deleteEps {
@@ -178,6 +178,13 @@ func cmdDownload(ctx context.Context, args []string, d Dependencies) error {
 			concat = media.ConcatVerified
 		}
 		if err := concat(ctx, episodeDir, merged, part.output); err != nil {
+			if errors.Is(err, media.ErrStreamMismatch) {
+				for _, rest := range parts[i+1:] {
+					if verr := media.ValidateEpisodes(ctx, episodeDir, files[rest.start:rest.end]); verr != nil {
+						return verr
+					}
+				}
+			}
 			return err
 		}
 		fmt.Fprintf(d.Stdout, "merged\t%s\t%d episodes\n", part.output, len(merged))
@@ -458,6 +465,10 @@ func existingEpisode(path string) (bool, error) {
 	return true, nil
 }
 
+type episodeChecker interface {
+	CheckEpisode(ctx context.Context, path string, expected time.Duration) error
+}
+
 // downloadEpisode saves one episode to path through a .part file, so path
 // only ever holds a complete episode. An existing path is skipped.
 func downloadEpisode(ctx context.Context, d Dependencies, episode model.Episode, path, quality string) (written int64, skipped bool, err error) {
@@ -489,15 +500,26 @@ func downloadEpisode(ctx context.Context, d Dependencies, episode model.Episode,
 	}
 	defer cleanup()
 	written, err = withBackup(ctx, d, stream, func(url string) (int64, error) {
-		n, err := saveStream(ctx, d, url, pb.AudioURL, key, pb.Protected, part, 0)
-		if err != nil || n > 0 {
+		n, err := saveStream(ctx, d, stream.Codec, url, pb.AudioURL, key, pb.Protected, part, 0)
+		if err != nil {
 			return n, err
 		}
-		// The backup writer needs a fresh destination after an empty CDN file.
-		if err := os.Remove(part); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return 0, err
+		if n == 0 {
+			// The backup writer needs a fresh destination after an empty CDN file.
+			if err := os.Remove(part); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return 0, err
+			}
+			return 0, fmt.Errorf("episode %d download was empty", episode.Number)
 		}
-		return 0, fmt.Errorf("episode %d download was empty", episode.Number)
+		if checker, ok := d.Media.(episodeChecker); ok && episode.Duration > 0 {
+			if err := checker.CheckEpisode(ctx, part, episode.Duration); err != nil {
+				if rmErr := os.Remove(part); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					return 0, rmErr
+				}
+				return 0, err
+			}
+		}
+		return n, nil
 	})
 	if err != nil {
 		return 0, false, err

@@ -445,3 +445,106 @@ func TestDownloadDetailURLRejectsCachedPreview(t *testing.T) {
 		t.Fatalf("cached input changed: %v", err)
 	}
 }
+
+func TestDownloadShortMediaTriesBackupAndRejectsTruncated(t *testing.T) {
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not installed", tool)
+		}
+	}
+	shortClip := makeDownloadTestClip(t, 1, 1)
+	fullClip := makeDownloadTestClip(t, 4, 4)
+	fullBytes, err := os.ReadFile(fullClip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/short.mp4", "/short-backup.mp4":
+			http.ServeFile(w, r, shortClip)
+		case "/full.mp4":
+			http.ServeFile(w, r, fullClip)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	for _, tc := range []struct {
+		name   string
+		backup string
+		exit   int
+	}{
+		{"backup recovers", "/full.mp4", ExitOK},
+		{"both short", "/short-backup.mp4", ExitFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newDetailCatalog()
+			svc.episodes[0].Duration = 4 * time.Second
+			svc.playback = &model.Playback{Streams: []model.Stream{{
+				URL:       server.URL + "/short.mp4",
+				BackupURL: server.URL + tc.backup,
+			}}}
+			var stderr bytes.Buffer
+			deps := Dependencies{Service: svc, Media: media.New(), Stdout: io.Discard, Stderr: &stderr}
+			dir := t.TempDir()
+			code := Run(context.Background(), []string{"download", detailURL, "--episodes", "1", "--no-merge", "--dir", dir}, deps)
+			if code != tc.exit {
+				t.Fatalf("exit %d, want %d, stderr: %s", code, tc.exit, &stderr)
+			}
+			if !strings.Contains(stderr.String(), "video duration 1s, shorter than catalog duration 4s; retrying the backup URL") {
+				t.Fatalf("missing backup retry after short primary: %s", &stderr)
+			}
+			if tc.exit == ExitOK {
+				got, err := os.ReadFile(filepath.Join(dir, "第001集.mp4"))
+				if err != nil || !bytes.Equal(got, fullBytes) {
+					t.Fatalf("saved %d bytes, want %d from full backup: %v", len(got), len(fullBytes), err)
+				}
+			} else if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Fatalf("expected no published or temp files after short backup, got %v (%v)", entries, err)
+			}
+		})
+	}
+}
+
+func TestDownloadMultiPartChecksLaterPartsBeforeStreamMismatch(t *testing.T) {
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not installed", tool)
+		}
+	}
+	defer func(chunk int) { mergeChunk = chunk }(mergeChunk)
+	mergeChunk = 2
+
+	dir := t.TempDir()
+	makeClip := func(name, size string, seconds int) {
+		t.Helper()
+		cmd := exec.Command("ffmpeg", "-nostdin", "-v", "error",
+			"-f", "lavfi", "-i", fmt.Sprintf("color=s=%s:r=2:d=%d", size, seconds),
+			"-f", "lavfi", "-i", fmt.Sprintf("sine=d=%d", seconds),
+			"-c:v", "mpeg4", "-c:a", "aac", filepath.Join(dir, name))
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("create %s: %v, %s", name, err, output)
+		}
+	}
+	makeClip("第001集.mp4", "32x32", 4)
+	makeClip("第002集.mp4", "64x64", 4)
+	makeClip("第003集.mp4", "32x32", 1)
+
+	svc := newDetailCatalog()
+	for i := range svc.episodes {
+		svc.episodes[i].Duration = 4 * time.Second
+	}
+	var stderr bytes.Buffer
+	deps := Dependencies{Service: svc, Media: &fakeMedia{}, Stdout: io.Discard, Stderr: &stderr}
+	code := Run(context.Background(), []string{"download", detailURL, "--dir", dir}, deps)
+	if code != ExitFailure {
+		t.Fatalf("exit %d, stderr %s", code, &stderr)
+	}
+	if !strings.Contains(stderr.String(), "第003集.mp4: video duration 1s, shorter than catalog duration 4s") {
+		t.Fatalf("expected part 2 truncated error, stderr %s", &stderr)
+	}
+	if strings.Contains(stderr.String(), "cannot stream-copy") {
+		t.Fatalf("reported stream mismatch before checking part 2 durations: %s", &stderr)
+	}
+}

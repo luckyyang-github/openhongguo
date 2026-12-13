@@ -256,9 +256,19 @@ func seconds(d time.Duration) string {
 	return strconv.FormatFloat(d.Seconds(), 'f', 6, 64)
 }
 
-// probeEpisodes probes every episode and checks that their video can be
-// copied into one track.
-func probeEpisodes(ctx context.Context, dir string, episodes []EpisodeFile) ([]episodeProbe, error) {
+// ErrStreamMismatch reports that episodes have incompatible non-audio streams
+// and cannot be stream-copied into one track without re-encoding.
+var ErrStreamMismatch = errors.New("their stream formats differ")
+
+// ValidateEpisodes probes every episode to ensure it is readable and its
+// video duration satisfies ExpectedDuration, without requiring uniform
+// stream formats across episodes.
+func ValidateEpisodes(ctx context.Context, dir string, episodes []EpisodeFile) error {
+	_, err := probeAllEpisodes(ctx, dir, episodes)
+	return err
+}
+
+func probeAllEpisodes(ctx context.Context, dir string, episodes []EpisodeFile) ([]episodeProbe, error) {
 	probes := make([]episodeProbe, len(episodes))
 	for i, episode := range episodes {
 		name := episode.Name
@@ -269,8 +279,21 @@ func probeEpisodes(ctx context.Context, dir string, episodes []EpisodeFile) ([]e
 		if probes[i], err = probeEpisode(ctx, dir, episode); err != nil {
 			return nil, err
 		}
+	}
+	return probes, nil
+}
+
+// probeEpisodes probes every episode first, so a corrupt or truncated file is
+// reported before a stream-format mismatch, then checks that their video can
+// be copied into one track.
+func probeEpisodes(ctx context.Context, dir string, episodes []EpisodeFile) ([]episodeProbe, error) {
+	probes, err := probeAllEpisodes(ctx, dir, episodes)
+	if err != nil {
+		return nil, err
+	}
+	for i := 1; i < len(episodes); i++ {
 		if !sameExceptAudio(probes[0].streams, probes[i].streams) {
-			return nil, fmt.Errorf("cannot stream-copy %s and %s: their stream formats differ", episodes[0].Name, name)
+			return nil, fmt.Errorf("cannot stream-copy %s and %s: %w", episodes[0].Name, episodes[i].Name, ErrStreamMismatch)
 		}
 	}
 	return probes, nil
@@ -317,16 +340,9 @@ func probeEpisode(ctx context.Context, dir string, episode EpisodeFile) (episode
 		return episodeProbe{}, fmt.Errorf("ffprobe %s: no video stream found", episode.Name)
 	}
 	raw, _ := info.Streams[video]["duration"].(string)
-	duration, err := time.ParseDuration(raw + "s")
-	if err != nil || duration <= 0 {
-		if episode.ExpectedDuration > 0 {
-			return episodeProbe{}, fmt.Errorf("%s: video duration unavailable, catalog duration %s", episode.Name, episode.ExpectedDuration)
-		}
-		return episodeProbe{}, fmt.Errorf("%s: video duration unavailable", episode.Name)
-	}
-	// The catalog gives whole seconds.
-	if expected := episode.ExpectedDuration; expected > 0 && expected-duration > time.Second {
-		return episodeProbe{}, fmt.Errorf("%s: video duration %s, shorter than catalog duration %s", episode.Name, duration, expected)
+	duration, err := checkVideoDuration(raw, episode.ExpectedDuration)
+	if err != nil {
+		return episodeProbe{}, fmt.Errorf("%s: %w", episode.Name, err)
 	}
 	raw, _ = info.Streams[video]["start_time"].(string)
 	start, err := time.ParseDuration(raw + "s")
@@ -338,4 +354,19 @@ func probeEpisode(ctx context.Context, dir string, episode EpisodeFile) (episode
 		delete(stream, "start_time")
 	}
 	return episodeProbe{streams: info.Streams, videoStart: start, videoDuration: duration}, nil
+}
+
+func checkVideoDuration(raw string, expected time.Duration) (time.Duration, error) {
+	duration, err := time.ParseDuration(raw + "s")
+	if err != nil || duration <= 0 {
+		if expected > 0 {
+			return 0, fmt.Errorf("video duration unavailable, catalog duration %s", expected)
+		}
+		return 0, errors.New("video duration unavailable")
+	}
+	// The catalog gives whole seconds.
+	if expected > 0 && expected-duration > time.Second {
+		return 0, fmt.Errorf("video duration %s, shorter than catalog duration %s", duration, expected)
+	}
+	return duration, nil
 }

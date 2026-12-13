@@ -13,14 +13,17 @@
 # selected episodes are merged.
 #
 # Each round is a plain `ohg download`, which skips episodes already on disk,
-# so a round only fetches what earlier rounds missed. The loop stops when ohg
-# exits 0 (all episodes saved and merged), on exit 2 (bad arguments), when
-# every merged file already exists, or on a merge error such as an episode
-# shorter than the catalog says, mismatched video formats or a failed
-# verification: those come from files already on disk, so retrying cannot
-# fix them (for mismatched video formats it names
-# scripts/reencode-episodes.sh). With --pick the series is chosen once up
-# front; every round then uses its ID.
+# so a round only fetches what earlier rounds missed. When a merge stops on
+# mismatched video formats ("cannot stream-copy ..."), the script runs
+# scripts/reencode-episodes.sh on <dir>/<merged-name> (keeping original files
+# in <dir>/<merged-name>/originals/) and immediately runs another `ohg download`
+# round to merge. The loop stops when ohg exits 0 (all episodes saved and
+# merged), on exit 2 (bad arguments), when every merged file already exists,
+# or on other merge errors (such as an episode shorter than the catalog says,
+# a failed verification, a failed re-encode, or formats that still cannot
+# stream-copy after re-encoding): those come from files already on disk, so
+# retrying cannot fix them. With --pick the series is chosen once up front;
+# every round then uses its ID.
 #
 # Each merged file is checked against its episodes, which are then deleted
 # (ohg --delete-episodes); a merge over 150 episodes becomes several files,
@@ -28,6 +31,7 @@
 #
 # Environment:
 #   OHG             ohg binary (default: bin/ohg in this repo, else ohg on PATH)
+#   REENCODE        re-encode script (default: scripts/reencode-episodes.sh); CQ, JOBS and SIZE pass through
 #   MAX_ATTEMPTS    rounds before giving up; 0 = no limit (default 0)
 #   RETRY_DELAY     seconds between rounds, doubled each failure (default 60)
 #   MAX_DELAY       cap for RETRY_DELAY growth (default 900)
@@ -54,6 +58,7 @@ set -- "$1" "${@:3}"
 repo_root=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 ohg=${OHG:-$repo_root/bin/ohg}
 [ -x "$ohg" ] || ohg=$(command -v ohg) || { echo "ohg not found; run: go build -o bin/ohg ./cmd/ohg" >&2; exit 1; }
+reencode=${REENCODE:-$repo_root/scripts/reencode-episodes.sh}
 for tool in ffmpeg ffprobe; do
     command -v "$tool" >/dev/null || { echo "$tool not found on PATH" >&2; exit 1; }
 done
@@ -137,33 +142,53 @@ if [ "${KEEP_EPISODES:-0}" != 1 ]; then
 fi
 set -- --merge-name "$merge_name" "$@"
 
-# Errors from the merge step (internal/media/concat.go) or a bad cached
-# episode: they depend on local files, not on the service, so stop on them.
-merge_error='cannot stream-copy|ffmpeg concat:|ffprobe |video duration|video start time|unsupported audio format|verify merge|delete episode|invalid existing episode file|no episodes to merge'
+# Download errors from a broken existing file on disk, an unplayable catalog
+# entry, or a missing local ffmpeg codec/encoder: retrying cannot fix them.
+fatal_download_error='invalid existing episode file|requires ffmpeg built with bvc2 decoder|no usable HEVC or H\.264 encoder|Could not find tag for codec none|is missing from the catalog|is unavailable for playback'
+# Errors from the merge step (internal/media/concat.go), which runs only once
+# every episode is on disk: retrying cannot fix them either.
+merge_error='cannot stream-copy|ffmpeg concat:|ffprobe |video duration|video start time|unsupported audio format|verify merge|delete episode|no episodes to merge'
 
-errlog=$(mktemp)
+tmpdir=$(mktemp -d)
+outlog=$tmpdir/out.log
+errlog=$tmpdir/err.log
+mkfifo "$tmpdir/out.fifo" "$tmpdir/err.fifo"
 child=
-# ohg and sleep run in the background and are waited on, so a signal reaches
-# this trap at once. Non-interactive bash starts background jobs with SIGINT
-# ignored, hence forwarding TERM, which ohg handles like Ctrl-C.
+tee_out=
+tee_err=
+reencoded=0
+# ohg, reencode-episodes.sh and sleep run in the background and are waited on,
+# so a signal reaches this trap at once. Non-interactive bash starts background
+# jobs with SIGINT ignored, hence forwarding TERM, which ohg and
+# reencode-episodes.sh handle like Ctrl-C.
 on_signal() {
     [ -n "$child" ] && kill -TERM "$child" 2>/dev/null && wait "$child" 2>/dev/null
+    [ -n "$tee_out" ] && kill -TERM "$tee_out" 2>/dev/null
+    [ -n "$tee_err" ] && kill -TERM "$tee_err" 2>/dev/null
+    wait 2>/dev/null
     echo >&2
     echo "interrupted after $attempt round(s); re-run to resume" >&2
     exit 130
 }
-trap 'rm -f "$errlog"' EXIT
+trap 'rm -rf "$tmpdir"' EXIT
 trap on_signal INT TERM
 
 while :; do
     attempt=$((attempt + 1))
     echo "=== round $attempt  $(date '+%F %T') ===" >&2
-    "$ohg" download "$@" 2> >(tee "$errlog" >&2) &
+    : >"$outlog"
+    : >"$errlog"
+    tee "$outlog" <"$tmpdir/out.fifo" &
+    tee_out=$!
+    tee "$errlog" <"$tmpdir/err.fifo" >&2 &
+    tee_err=$!
+    "$ohg" download "$@" >"$tmpdir/out.fifo" 2>"$tmpdir/err.fifo" &
     child=$!
     wait "$child"
     rc=$?
     child=
-    wait  # let tee flush before errlog is read
+    wait "$tee_out" "$tee_err"
+    tee_out= tee_err=
     if [ $rc -eq 0 ]; then
         echo "=== done in $attempt round(s) ===" >&2
         exit 0
@@ -177,23 +202,73 @@ while :; do
         exit "$rc"
     fi
     if grep -q 'cannot stream-copy' "$errlog"; then
-        # The episodes came from different masters; only a re-encode to one
-        # format lets the merge copy their video. They are in the merged
-        # name's directory (see ohg --merge-name).
-        dir= prev=
-        for arg in "$@"; do
-            case $arg in --dir=*) dir=${arg#--dir=} ;; esac
-            [ "$prev" = --dir ] && dir=$arg
-            prev=$arg
-        done
-        episode_dir=$(printf '%q' "${dir:+$dir/}${merge_name%.[mM][pP]4}")
-        [ -n "$dir" ] || episode_dir="<download-dir>/$episode_dir"
-        echo "the episodes' video formats differ; re-encode them on the GPU with" >&2
-        echo "  $repo_root/scripts/reencode-episodes.sh $episode_dir" >&2
-        echo "then re-run this command" >&2
+        if [ $reencoded -eq 1 ]; then
+            echo "merge still cannot stream-copy after re-encoding (see above); fix the episodes, then re-run" >&2
+            exit "$rc"
+        fi
+        if [ "$max_attempts" -gt 0 ] && [ "$attempt" -ge "$max_attempts" ]; then
+            echo "giving up after $attempt round(s) (last exit $rc)" >&2
+            exit "$rc"
+        fi
+        # The episodes came from different masters; re-encode them to one
+        # format on the GPU so the next round can stream-copy and merge them.
+        # Read the episode directory from ohg's per-episode progress lines,
+        # which carry the resolved series title when --dir is unset.
+        episode_path=$(awk -F'\t' '$1 ~ /^[0-9]+$/ && NF >= 3 && ($NF == "exists" || $NF ~ /^[0-9]+$/) {
+            sub(/^[0-9]+\t/, "")
+            sub(/\t(exists|[0-9]+)$/, "")
+            print
+            exit
+        }' "$outlog")
+        episode_dir=
+        if [ -n "$episode_path" ]; then
+            episode_dir=$(dirname -- "$episode_path")
+        else
+            dir= want_dir=0
+            for arg in "$@"; do
+                if [ $want_dir -eq 1 ]; then dir=$arg; want_dir=0; continue; fi
+                case $arg in
+                --) break ;;
+                --dir) want_dir=1 ;;
+                --dir=*) dir=${arg#--dir=} ;;
+                esac
+            done
+            [ -n "$dir" ] && episode_dir="$dir/${merge_name%.[mM][pP]4}"
+        fi
+        case $episode_dir in -*) episode_dir=./$episode_dir ;; esac
+        if [ -z "$episode_dir" ] || [ ! -d "$episode_dir" ]; then
+            echo "cannot locate the episode directory to re-encode${episode_dir:+ ($episode_dir)}" >&2
+            exit "$rc"
+        fi
+        if [ ! -x "$reencode" ]; then
+            echo "re-encode script not found: $reencode" >&2
+            exit 1
+        fi
+        echo "=== episodes' video formats differ; re-encoding $episode_dir ===" >&2
+        (
+            if command -v flock >/dev/null 2>&1; then
+                exec 9<"$episode_dir" || exit 1
+                flock 9 || exit 1
+            fi
+            exec "$reencode" "$episode_dir"
+        ) &
+        child=$!
+        wait "$child"
+        reencode_rc=$?
+        child=
+        if [ $reencode_rc -ne 0 ]; then
+            echo "re-encode failed (exit $reencode_rc); fix the issue above, then re-run" >&2
+            exit "$reencode_rc"
+        fi
+        reencoded=1
+        echo "=== re-encode complete; resuming merge ===" >&2
+        continue
+    fi
+    if grep -Eq "$fatal_download_error" "$errlog"; then
+        echo "download failed on a local file, codec, or catalog entry that retrying cannot fix (see the error above); fix it, then re-run" >&2
         exit "$rc"
     fi
-    if grep -Eq "$merge_error" "$errlog"; then
+    if ! grep -q 'episodes failed; missing episodes:' "$errlog" && grep -Eq "$merge_error" "$errlog"; then
         echo "merge step failed on files already on disk (see the error above); fix them, then re-run" >&2
         exit "$rc"
     fi

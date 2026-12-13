@@ -90,16 +90,38 @@ func (p *Playback) Select(quality string) (Stream, error) {
 	want := strings.ToLower(strings.TrimSpace(quality))
 	switch want {
 	case "", "best":
-		return usable[len(usable)-1], nil
+		pool := preferNonByteVC2(usable)
+		return pool[len(pool)-1], nil
 	case "worst":
-		return usable[0], nil
+		pool := preferNonByteVC2(usable)
+		return pool[0], nil
 	}
+	matched := make([]Stream, 0, len(usable))
 	for _, s := range usable {
 		if strings.EqualFold(s.Definition, quality) || strings.EqualFold(s.Quality, quality) || strings.EqualFold(s.Codec, quality) {
-			return s, nil
+			matched = append(matched, s)
 		}
 	}
-	return Stream{}, fmt.Errorf("quality %q is not offered (available: %s)", quality, strings.Join(definitions(usable), " "))
+	if len(matched) == 0 {
+		return Stream{}, fmt.Errorf("quality %q is not offered (available: %s)", quality, strings.Join(definitions(usable), " "))
+	}
+	if want != "bytevc2" {
+		matched = preferNonByteVC2(matched)
+	}
+	return matched[len(matched)-1], nil
+}
+
+func preferNonByteVC2(streams []Stream) []Stream {
+	nonBvc2 := make([]Stream, 0, len(streams))
+	for _, s := range streams {
+		if !strings.EqualFold(strings.TrimSpace(s.Codec), "bytevc2") {
+			nonBvc2 = append(nonBvc2, s)
+		}
+	}
+	if len(nonBvc2) > 0 {
+		return nonBvc2
+	}
+	return streams
 }
 
 // heightRank 给表示形式排序。显式的高度优先；

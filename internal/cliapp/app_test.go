@@ -528,6 +528,15 @@ type fakeMedia struct {
 	decrypted    int64
 	decryptErr   error
 
+	transcodeCalls int
+	transcodeURL   string
+	transcodeAudio string
+	transcodeLimit int
+	transcodeKey   string
+	transcodePath  string
+	transcoded     int64
+	transcodeErr   error
+
 	streamURL      string
 	streamAudio    string
 	streamKey      string
@@ -580,6 +589,30 @@ func (m *fakeMedia) Decrypt(_ context.Context, url, audio, key, path string, lim
 		return 4096, nil
 	}
 	return m.decrypted, nil
+}
+
+func (m *fakeMedia) Transcode(_ context.Context, url, audio, key, path string, limit int) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.transcodeCalls++
+	m.saved = append(m.saved, url)
+	if m.writeFiles && m.transcodeErr == nil {
+		if err := os.WriteFile(path, []byte("mp4"), 0o644); err != nil {
+			return 0, err
+		}
+	}
+	m.transcodeLimit = limit
+	m.transcodeURL = url
+	m.transcodeAudio = audio
+	m.transcodeKey = key
+	m.transcodePath = path
+	if m.transcodeErr != nil {
+		return 0, m.transcodeErr
+	}
+	if m.transcoded == 0 {
+		return 4096, nil
+	}
+	return m.transcoded, nil
 }
 
 func (m *fakeMedia) Play(_ context.Context, req mediapkg.Request) (mediapkg.Result, error) {
@@ -1243,5 +1276,104 @@ func TestShortRankFilterAndCuesCommands(t *testing.T) {
 		if code, _ := run(args...); code != ExitUsage {
 			t.Fatalf("%v exit %d", args, code)
 		}
+	}
+}
+
+func TestDownloadTranscodesByteVC2Episode(t *testing.T) {
+	pb := &model.Playback{
+		EpisodeID:   "7100000000000201",
+		Protected:   true,
+		KeyMaterial: "nLwSxG6JI85zhT//c7AK4HauO+lzrg7TdZwO0XWrP+J0pDypqQ==",
+		Streams: []model.Stream{
+			{
+				Definition: "1080p",
+				Codec:      "bytevc2",
+				URL:        "https://media.invalid/bvc2-main.mp4",
+				BackupURL:  "https://backup.invalid/bvc2-bak.mp4",
+				Protected:  true,
+				Encryption: "cenc-aes-ctr",
+			},
+		},
+	}
+	svc := &playService{episodes: playFixtures(), playback: pb, playErr: sdk.ErrDRMProtected}
+	media := &fakeMedia{writeFiles: true, transcoded: 8192}
+	dir := t.TempDir()
+	var out, errOut bytes.Buffer
+	deps := Dependencies{Service: svc, Media: media, Stdout: &out, Stderr: &errOut}
+	if code := Run(context.Background(), []string{"download", "7100000000000101", "--episodes", "1", "--no-merge", "--dir", dir}, deps); code != ExitOK {
+		t.Fatalf("exit %d, stderr: %s", code, errOut.String())
+	}
+	if media.transcodeCalls != 1 || media.transcodeURL != "https://media.invalid/bvc2-main.mp4" {
+		t.Fatalf("transcodeCalls=%d url=%q", media.transcodeCalls, media.transcodeURL)
+	}
+	if media.decryptPath != "" || media.savedPath != "" {
+		t.Fatal("bytevc2 stream invoked Decrypt or Save instead of Transcode")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "第001集.mp4")); err != nil {
+		t.Fatalf("expected downloaded file: %v", err)
+	}
+}
+
+func TestDownloadByteVC2DoesNotRetryBackupOnUnsupportedCodec(t *testing.T) {
+	pb := &model.Playback{
+		EpisodeID:   "7100000000000201",
+		Protected:   true,
+		KeyMaterial: "nLwSxG6JI85zhT//c7AK4HauO+lzrg7TdZwO0XWrP+J0pDypqQ==",
+		Streams: []model.Stream{
+			{
+				Definition: "1080p",
+				Codec:      "bytevc2",
+				URL:        "https://media.invalid/bvc2-main.mp4",
+				BackupURL:  "https://backup.invalid/bvc2-bak.mp4",
+				Protected:  true,
+				Encryption: "cenc-aes-ctr",
+			},
+		},
+	}
+	svc := &playService{episodes: playFixtures(), playback: pb, playErr: sdk.ErrDRMProtected}
+	media := &fakeMedia{transcodeErr: mediapkg.ErrCodecUnsupported}
+	var errOut bytes.Buffer
+	deps := Dependencies{Service: svc, Media: media, Stdout: io.Discard, Stderr: &errOut}
+	if code := Run(context.Background(), []string{"download", "7100000000000101", "--episodes", "1", "--no-merge", "--dir", t.TempDir()}, deps); code != ExitFailure {
+		t.Fatalf("exit %d, stderr: %s", code, errOut.String())
+	}
+	if media.transcodeCalls != 1 {
+		t.Fatalf("expected 1 transcode call (no backup retry), got %d", media.transcodeCalls)
+	}
+	if strings.Contains(errOut.String(), "retrying the backup URL") {
+		t.Fatalf("unexpected backup retry on ErrCodecUnsupported: %s", errOut.String())
+	}
+}
+
+func TestPlayByteVC2TranscodesViaTempFile(t *testing.T) {
+	pb := &model.Playback{
+		EpisodeID:   "7100000000000201",
+		Protected:   true,
+		KeyMaterial: "nLwSxG6JI85zhT//c7AK4HauO+lzrg7TdZwO0XWrP+J0pDypqQ==",
+		Streams: []model.Stream{
+			{
+				Definition: "1080p",
+				Codec:      "bytevc2",
+				URL:        "https://media.invalid/bvc2-main.mp4",
+				Protected:  true,
+				Encryption: "cenc-aes-ctr",
+			},
+		},
+	}
+	svc := &playService{episodes: playFixtures(), playback: pb, playErr: sdk.ErrDRMProtected}
+	media := &fakeMedia{writeFiles: true, transcoded: 8192}
+	var errOut bytes.Buffer
+	deps := Dependencies{Service: svc, Media: media, Stdout: io.Discard, Stderr: &errOut}
+	if code := Run(context.Background(), []string{"play", "7100000000000101", "--player", "mpv"}, deps); code != ExitOK {
+		t.Fatalf("exit %d, stderr: %s", code, errOut.String())
+	}
+	if len(media.streamed) != 0 {
+		t.Fatalf("bytevc2 play streamed raw URL directly to player: %q", media.streamed)
+	}
+	if media.transcodeCalls != 1 || media.transcodeURL != "https://media.invalid/bvc2-main.mp4" {
+		t.Fatalf("transcodeCalls=%d url=%q", media.transcodeCalls, media.transcodeURL)
+	}
+	if media.opened != media.transcodePath || media.player != "mpv" {
+		t.Fatalf("opened=%q player=%q (want %q)", media.opened, media.player, media.transcodePath)
 	}
 }

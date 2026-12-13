@@ -54,6 +54,7 @@ type Media interface {
 	Open(ctx context.Context, url, player string) error
 	Save(ctx context.Context, url, path string) (int64, error)
 	Decrypt(ctx context.Context, url, audio, key, path string, limitSeconds int) (int64, error)
+	Transcode(ctx context.Context, url, audio, key, path string, limitSeconds int) (int64, error)
 	// Play plays a stream without writing a file, decrypting it with
 	// req.Key when set, and reports where playback stopped and whether the
 	// viewer asked for another episode. It returns media.ErrStopped when the

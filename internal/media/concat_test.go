@@ -294,3 +294,45 @@ func TestConcatVerifiedRefusesDroppedStreams(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestConcatReportsTruncatedEpisodeBeforeStreamMismatch(t *testing.T) {
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not installed", tool)
+		}
+	}
+	dir := t.TempDir()
+	makeClip := func(name, size, seconds string) {
+		t.Helper()
+		cmd := exec.Command("ffmpeg", "-v", "error", "-nostdin",
+			"-f", "lavfi", "-i", "color=c=blue:s="+size+":r=2:d="+seconds,
+			"-f", "lavfi", "-i", "sine=d="+seconds,
+			"-c:v", "mpeg4", "-c:a", "aac", filepath.Join(dir, name))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("create %s: %v: %s", name, err, out)
+		}
+	}
+	makeClip("第001集.mp4", "32x32", "2")
+	makeClip("第002集.mp4", "64x64", "2")
+	makeClip("第003集.mp4", "32x32", "1")
+
+	outDir := t.TempDir()
+	files := []EpisodeFile{
+		{Name: "第001集.mp4", ExpectedDuration: 2 * time.Second},
+		{Name: "第002集.mp4", ExpectedDuration: 2 * time.Second},
+		{Name: "第003集.mp4", ExpectedDuration: 4 * time.Second},
+	}
+	err := Concat(context.Background(), dir, files, filepath.Join(outDir, "out.mp4"))
+	if err == nil || !strings.Contains(err.Error(), "第003集.mp4: video duration 1s, shorter than catalog duration 4s") {
+		t.Fatalf("expected truncated episode error before stream mismatch, got %v", err)
+	}
+	if errors.Is(err, ErrStreamMismatch) {
+		t.Fatalf("unexpected ErrStreamMismatch when truncated episode exists: %v", err)
+	}
+
+	files[2].ExpectedDuration = time.Second
+	err = Concat(context.Background(), dir, files, filepath.Join(outDir, "out.mp4"))
+	if !errors.Is(err, ErrStreamMismatch) || !strings.Contains(err.Error(), "cannot stream-copy 第001集.mp4 and 第002集.mp4: their stream formats differ") {
+		t.Fatalf("expected ErrStreamMismatch once all durations pass, got %v", err)
+	}
+}
