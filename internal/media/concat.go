@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -119,8 +120,9 @@ func concat(ctx context.Context, dir string, episodes []EpisodeFile, output stri
 	}
 
 	// auto_convert would rewrite H.264 packets to Annex B with parameter sets
-	// added; every episode has the same decoder configuration, checked above,
-	// so packets are copied untouched.
+	// added; every episode has the same decoder configuration or, as hev1,
+	// carries its own in its packets, checked above, so packets are copied
+	// untouched.
 	args := []string{"-v", "error", "-nostdin", "-y", "-copyts",
 		"-f", "concat", "-safe", "0", "-auto_convert", "0", "-protocol_whitelist", "file", "-i", list.Name()}
 	var pcm, feed *os.File
@@ -132,6 +134,11 @@ func concat(ctx context.Context, dir string, episodes []EpisodeFile, output stri
 			"-ac", strconv.Itoa(format.channels), "-i", "pipe:0")
 	}
 	args = append(args, "-map", "0:v:0", "-c:v", "copy")
+	// The merged track keeps the episodes' tag: under hvc1 a player may
+	// ignore the in-band parameter sets that hev1 episodes switch with.
+	if slices.ContainsFunc(probes[0].streams, hev1Video) {
+		args = append(args, "-tag:v", "hev1")
+	}
 	if format != nil {
 		args = append(args, "-map", "1:a:0", "-c:a", "aac", "-b:a", audioBitrate)
 	}
@@ -291,23 +298,85 @@ func probeEpisodes(ctx context.Context, dir string, episodes []EpisodeFile) ([]e
 	if err != nil {
 		return nil, err
 	}
+	switched := false
 	for i := 1; i < len(episodes); i++ {
-		if !sameExceptAudio(probes[0].streams, probes[i].streams) {
+		if sameExceptAudio(probes[0].streams, probes[i].streams, false) {
+			continue
+		}
+		if !sameExceptAudio(probes[0].streams, probes[i].streams, true) {
 			return nil, fmt.Errorf("cannot stream-copy %s and %s: %w", episodes[0].Name, episodes[i].Name, ErrStreamMismatch)
+		}
+		switched = true
+	}
+	// The tag only allows parameter sets in the samples. Once the decoder
+	// switches configuration, every later episode, including one alike to
+	// the first, must bring its own, or its pictures decode against another
+	// episode's while the packet-level verification still passes.
+	if switched {
+		for _, episode := range episodes {
+			ok, err := firstPacketHasSPS(ctx, dir, episode.Name)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, fmt.Errorf("cannot stream-copy %s and %s: %s carries no in-band parameter sets: %w",
+					episodes[0].Name, episode.Name, episode.Name, ErrStreamMismatch)
+			}
 		}
 	}
 	return probes, nil
 }
 
+// firstPacketHasSPS reports whether the first video packet of an episode
+// carries an SPS ahead of its picture.
+func firstPacketHasSPS(ctx context.Context, dir, name string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "trace", "-protocol_whitelist", "file",
+		"-i", "./"+name, "-map", "0:v:0", "-c", "copy", "-bsf:v", "trace_headers", "-frames:v", "1", "-f", "null", "-")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return false, fmt.Errorf("ffmpeg trace_headers %s: %w", name, err)
+	}
+	// trace_headers prints the extradata first, then "Packet:" and the
+	// packet's NAL units.
+	inPacket := false
+	for _, line := range strings.Split(string(out), "\n") {
+		if !strings.Contains(line, "[trace_headers") {
+			continue
+		}
+		if strings.Contains(line, "Packet:") {
+			inPacket = true
+		} else if inPacket && strings.Contains(line, "33(SPS)") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // sameExceptAudio reports whether a and b have the same stream layout and
-// identical non-audio streams.
-func sameExceptAudio(a, b []map[string]any) bool {
+// identical non-audio streams. With switchable set, two HEVC streams tagged
+// hev1 may differ in their decoder configuration: hev1 allows parameter sets
+// in the samples, and scripts/normalize-episodes.sh repeats each episode's
+// own before every IRAP picture, so the decoder switches to them at the
+// episode's first picture whatever the merged track's sample entry holds.
+// The caller checks that the parameter sets are really there.
+func sameExceptAudio(a, b []map[string]any, switchable bool) bool {
 	return slices.EqualFunc(a, b, func(x, y map[string]any) bool {
 		if x["codec_type"] == "audio" {
 			return y["codec_type"] == "audio"
 		}
+		if switchable && hev1Video(x) && hev1Video(y) {
+			x, y = maps.Clone(x), maps.Clone(y)
+			delete(x, "extradata_hash")
+			delete(y, "extradata_hash")
+		}
 		return reflect.DeepEqual(x, y)
 	})
+}
+
+// hev1Video reports whether a probed stream is HEVC video tagged hev1.
+func hev1Video(stream map[string]any) bool {
+	return stream["codec_type"] == "video" && stream["codec_name"] == "hevc" && stream["codec_tag_string"] == "hev1"
 }
 
 type episodeProbe struct {

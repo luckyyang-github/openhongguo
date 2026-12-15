@@ -295,6 +295,96 @@ func TestConcatVerifiedRefusesDroppedStreams(t *testing.T) {
 	}
 }
 
+// HEVC episodes whose parameter sets differ cannot share an hvc1 sample
+// entry. Tagged hev1 with their parameter sets in-band, as
+// scripts/normalize-episodes.sh leaves them, they merge into one hev1 track
+// that decodes to every episode's frames.
+func TestConcatVerifiedSwitchesHEV1ParameterSets(t *testing.T) {
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not installed", tool)
+		}
+	}
+	dir := t.TempDir()
+	// SAO and sign hiding change the SPS and PPS; the reorder depth stays the
+	// same, as normalize-episodes.sh requires for the in-band form.
+	params := []string{"info=0:log-level=error:ref=3:bframes=2:sao=0:signhide=0", "info=0:log-level=error:ref=3:bframes=2"}
+	makeHEVC := func(name, color, x265Params string, extra ...string) {
+		t.Helper()
+		args := append([]string{"-v", "error", "-nostdin",
+			"-f", "lavfi", "-i", "color=c=" + color + ":s=64x64:r=10:d=2", "-f", "lavfi", "-i", "sine=d=2",
+			"-map", "0:v", "-map", "1:a", "-c:v", "libx265", "-g", "10", "-x265-params", x265Params,
+			"-c:a", "aac"}, extra...)
+		if b, err := exec.Command("ffmpeg", append(args, filepath.Join(dir, name))...).CombinedOutput(); err != nil {
+			t.Skipf("no libx265 encoder: %s", b)
+		}
+	}
+	frameHashes := func(dir, name string) []string {
+		t.Helper()
+		var stderr bytes.Buffer
+		cmd := exec.Command("ffmpeg", "-v", "error", "-nostdin", "-i", filepath.Join(dir, name),
+			"-map", "0:v:0", "-f", "framemd5", "-")
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil || stderr.Len() != 0 {
+			t.Fatalf("decode %s: %v: %s", name, err, stderr.String())
+		}
+		var hashes []string
+		for _, line := range strings.Split(string(out), "\n") {
+			if line != "" && line[0] != '#' {
+				fields := strings.Split(line, ",")
+				hashes = append(hashes, strings.TrimSpace(fields[len(fields)-1]))
+			}
+		}
+		return hashes
+	}
+
+	makeHEVC("a-hvc1.mp4", "red", params[0], "-tag:v", "hvc1")
+	makeHEVC("b-hvc1.mp4", "blue", params[1], "-tag:v", "hvc1")
+	outDir := t.TempDir()
+	err := ConcatVerified(context.Background(), dir, []EpisodeFile{{Name: "a-hvc1.mp4"}, {Name: "b-hvc1.mp4"}}, filepath.Join(outDir, "hvc1.mp4"))
+	if !errors.Is(err, ErrStreamMismatch) {
+		t.Fatalf("merged hvc1 episodes with different parameter sets: %v", err)
+	}
+
+	// Tagged hev1 straight from the encoder, the parameter sets stay in the
+	// sample entry only, so the episodes cannot switch and are refused.
+	makeHEVC("a-tag-only.mp4", "red", params[0], "-tag:v", "hev1")
+	makeHEVC("b-tag-only.mp4", "blue", params[1], "-tag:v", "hev1")
+	err = ConcatVerified(context.Background(), dir, []EpisodeFile{{Name: "a-tag-only.mp4"}, {Name: "b-tag-only.mp4"}}, filepath.Join(outDir, "tag-only.mp4"))
+	if !errors.Is(err, ErrStreamMismatch) || !strings.Contains(err.Error(), "no in-band parameter sets") {
+		t.Fatalf("merged hev1 episodes without in-band parameter sets: %v", err)
+	}
+
+	// As normalize-episodes.sh does: remuxing from MP4 through
+	// hevc_mp4toannexb puts the parameter sets before every IRAP picture.
+	// (On an encoder's Annex B output the filter adds nothing.)
+	for _, name := range []string{"a", "b"} {
+		cmd := exec.Command("ffmpeg", "-v", "error", "-nostdin", "-i", filepath.Join(dir, name+"-hvc1.mp4"),
+			"-map", "0", "-c", "copy", "-bsf:v", "hevc_mp4toannexb", "-tag:v", "hev1", filepath.Join(dir, name+"-hev1.mp4"))
+		if b, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("remux %s: %v: %s", name, err, b)
+		}
+	}
+	files := []EpisodeFile{{Name: "a-hev1.mp4"}, {Name: "b-hev1.mp4"}, {Name: "a-hev1.mp4"}}
+	out := filepath.Join(outDir, "hev1.mp4")
+	if err := ConcatVerified(context.Background(), dir, files, out); err != nil {
+		t.Fatal(err)
+	}
+	tag, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "stream=codec_tag_string", "-of", "csv=p=0", out).Output()
+	if err != nil || strings.TrimSpace(string(tag)) != "hev1" {
+		t.Fatalf("merged tag = %q, %v; want hev1", tag, err)
+	}
+	var want []string
+	for _, file := range files {
+		want = append(want, frameHashes(dir, file.Name)...)
+	}
+	if got := frameHashes(outDir, "hev1.mp4"); len(want) != 60 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("merged frames (%d) differ from the episodes' (%d)", len(got), len(want))
+	}
+}
+
 func TestConcatReportsTruncatedEpisodeBeforeStreamMismatch(t *testing.T) {
 	for _, tool := range []string{"ffmpeg", "ffprobe"} {
 		if _, err := exec.LookPath(tool); err != nil {

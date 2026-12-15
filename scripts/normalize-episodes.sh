@@ -1,0 +1,374 @@
+#!/usr/bin/env bash
+# Make a download directory's HEVC episodes mergeable without re-encoding,
+# so `ohg download` can stream-copy them into one file with no quality loss.
+#
+# Usage: normalize-episodes.sh <download-dir>
+#
+# A series served from two masters often differs only in its frame size by a
+# few pixels (e.g. 1920x1080 and 1918x1080): both are coded at 1920 wide and
+# one crops two columns away in the SPS conformance window. This rewrites
+# that window with hevc_metadata so every episode shows the smallest frame
+# size in the directory. Only the parameter sets change; every coded picture
+# is kept bit for bit.
+#
+# When the parameter sets still differ after cropping (an episode coded at
+# another width, such as 1928 cropped to 1924, or another encoder setting),
+# every episode also gets its VPS/SPS/PPS repeated in-band before each IRAP
+# picture and is tagged hev1 instead of hvc1. The merge then copies the
+# episodes into one hev1 track and the decoder switches parameter sets at
+# each episode's first picture. Most players handle hev1; Apple's QuickTime
+# and Safari refuse it, which is why the in-band form is only used when the
+# parameter sets cannot be made identical.
+#
+# Each new file is checked before it replaces its episode: same packet count
+# per stream, same video start and duration, and every decoded frame equal
+# to the original's, cropped the same way. The original moves to
+# <download-dir>/originals/. An episode is done when its original is there
+# and its file already has the target size and tag; anything else (such as a
+# re-encode left by reencode-episodes.sh) is rebuilt from the original, so
+# an interrupted run resumes. Delete originals/ once the merged file looks
+# right.
+#
+# Exit status: 0 done or nothing to do, 1 error, 2 bad arguments, 3 the
+# episodes cannot be made mergeable this way (other codecs, pixel formats,
+# time bases or stream layouts, sizes more than MAX_CROP apart, or, when the
+# in-band form is needed, different picture buffering or reordering limits,
+# around which FFmpeg mistimes frames); nothing was changed then, and
+# scripts/reencode-episodes.sh is the fallback.
+#
+# Environment:
+#   JOBS      episodes processed at once (default 4)
+#   MAX_CROP  most pixels cropped from either dimension (default 16)
+set -uo pipefail
+
+if [ $# -ne 1 ] || [ ! -d "$1" ]; then
+    awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
+    exit 2
+fi
+dir=${1%/}
+orig=$dir/originals
+jobs_max=${JOBS:-4}
+max_crop=${MAX_CROP:-16}
+case $jobs_max in '' | 0 | *[!0-9]*) echo "JOBS must be a positive whole number" >&2; exit 2 ;; esac
+case $max_crop in '' | *[!0-9]*) echo "MAX_CROP must be a whole number" >&2; exit 2 ;; esac
+for tool in ffmpeg ffprobe; do
+    command -v "$tool" >/dev/null || { echo "$tool not found on PATH" >&2; exit 1; }
+done
+for bsf in hevc_metadata hevc_mp4toannexb trace_headers; do
+    ffmpeg -hide_banner -bsfs 2>/dev/null | grep -qx "$bsf" ||
+        { echo "ffmpeg lacks the $bsf bitstream filter" >&2; exit 1; }
+done
+
+# Episodes and merged-only originals, as in reencode-episodes.sh. A kill
+# between the two moves of a swap leaves the checked file in its temp name.
+declare -A seen=()
+episodes=()
+merged=()
+for path in "$dir"/第*集.mp4 "$orig"/第*集.mp4; do
+    name=${path##*/}
+    [[ -f $path && $name =~ ^第[0-9]+集\.mp4$ && -z ${seen[$name]:-} ]] || continue
+    seen[$name]=1
+    if [ "$path" = "$orig/$name" ]; then
+        if [ ! -f "$dir/.$name.normalize.mp4" ]; then
+            merged+=("$name")
+            continue
+        fi
+        mv "$dir/.$name.normalize.mp4" "$dir/$name" || exit 1
+        echo "$name: finished an interrupted swap" >&2
+    fi
+    episodes+=("$name")
+done
+if [ ${#episodes[@]} -eq 0 ]; then
+    echo "no 第N集.mp4 episodes in $dir" >&2
+    exit 1
+fi
+mapfile -t episodes < <(printf '%s\n' "${episodes[@]}" | sort)
+# Merged episodes still choose the target, so it does not shift with what is
+# left to merge.
+mapfile -t sources < <(printf '%s\n' "${episodes[@]}" "${merged[@]}" | sort)
+
+source_of() {
+    if [ -f "$orig/$1" ]; then echo "$orig/$1"; else echo "$dir/$1"; fi
+}
+
+# The video fields the merge compares (internal/media/concat.go) and the
+# stream layout, as codec|profile|pix_fmt|time_base|width|height|tag|
+# extradata hash|layout. ffprobe prints fields in its own order, hence the
+# key=value parsing.
+probe_file() {
+    ffprobe -v error -show_data_hash sha256 \
+        -show_entries stream=codec_type,codec_name,profile,codec_tag_string,width,height,pix_fmt,time_base,extradata_hash \
+        -of compact=p=0 "$1" |
+        awk -F'|' '{
+                split("", v)
+                for (i = 1; i <= NF; i++) {
+                    eq = index($i, "=")
+                    if (eq) v[substr($i, 1, eq - 1)] = substr($i, eq + 1)
+                }
+                layout = layout (layout == "" ? "" : "+") v["codec_type"]
+                if (v["codec_type"] == "video") {
+                    n++
+                    video = v["codec_name"] "|" v["profile"] "|" v["pix_fmt"] "|" v["time_base"] "|" \
+                        v["width"] "|" v["height"] "|" v["codec_tag_string"] "|" v["extradata_hash"]
+                }
+            }
+            END { if (n != 1) exit 1; print video "|" layout }'
+}
+
+# Coded size and conformance window, in luma samples, from the SPS that
+# trace_headers prints for the extradata, then the SPS's picture buffering
+# and reordering limits.
+sps_geometry() {
+    ffmpeg -nostdin -v trace -i "$1" -map 0:v:0 -c copy -bsf:v trace_headers -frames:v 1 -f null - 2>&1 |
+        awk '/trace_headers/ && /Packet:/ { exit }
+            /trace_headers/ {
+                for (i = 1; i <= NF; i++) if ($i == "=") {
+                    v[$(i - 2)] = $(i + 1)
+                    if ($(i - 2) ~ /^sps_max_(dec_pic_buffering_minus1|num_reorder_pics|latency_increase_plus1)\[/)
+                        dpb = dpb " " $(i - 2) "=" $(i + 1)
+                }
+            }
+            END {
+                if (v["pic_width_in_luma_samples"] == "" || v["pic_height_in_luma_samples"] == "") exit 1
+                # 4:2:0 only (checked by the caller): offsets count chroma samples.
+                print v["pic_width_in_luma_samples"] "," v["pic_height_in_luma_samples"] "," \
+                    2 * v["conf_win_left_offset"] "," 2 * v["conf_win_right_offset"] "," \
+                    2 * v["conf_win_top_offset"] "," 2 * v["conf_win_bottom_offset"] "," dpb
+            }'
+}
+
+declare -A info=()
+for name in "${sources[@]}"; do
+    info[$name]=$(probe_file "$(source_of "$name")") || { echo "ffprobe failed on $name" >&2; exit 1; }
+done
+
+# Everything but size, tag and decoder configuration must already agree.
+not_normalizable() {
+    echo "cannot normalize without re-encoding: $1" >&2
+    exit 3
+}
+first=${sources[0]}
+IFS='|' read -r codec0 profile0 pix0 tb0 _ _ _ _ layout0 <<<"${info[$first]}"
+[ "$codec0" = hevc ] || not_normalizable "$first is $codec0, not HEVC"
+[ "$pix0" = yuv420p ] || not_normalizable "$first is $pix0, not yuv420p"
+min_w= min_h= max_w=0 max_h=0
+for name in "${sources[@]}"; do
+    IFS='|' read -r codec profile pix tb w h _ _ layout <<<"${info[$name]}"
+    if [ "$codec|$profile|$pix|$tb|$layout" != "$codec0|$profile0|$pix0|$tb0|$layout0" ]; then
+        not_normalizable "$name ($codec $profile $pix $tb $layout) and $first ($codec0 $profile0 $pix0 $tb0 $layout0) differ"
+    fi
+    [ -z "$min_w" ] || [ "$w" -lt "$min_w" ] && min_w=$w
+    [ -z "$min_h" ] || [ "$h" -lt "$min_h" ] && min_h=$h
+    [ "$w" -gt "$max_w" ] && max_w=$w
+    [ "$h" -gt "$max_h" ] && max_h=$h
+done
+if [ $((max_w - min_w)) -gt "$max_crop" ] || [ $((max_h - min_h)) -gt "$max_crop" ]; then
+    not_normalizable "frame sizes range from ${min_w}x$min_h to ${max_w}x$max_h, more than MAX_CROP=$max_crop pixels apart"
+fi
+width=$min_w height=$min_h
+
+# The new conformance window keeps each episode's left and top offsets and
+# crops the rest from the right and bottom, so no picture moves. The SPS is
+# shared by every episode that has the same extradata.
+declare -A geometry=() crop=()
+for name in "${sources[@]}"; do
+    IFS='|' read -r _ _ _ _ _ _ _ hash _ <<<"${info[$name]}"
+    if [ -z "${geometry[$hash]:-}" ]; then
+        geometry[$hash]=$(sps_geometry "$(source_of "$name")") ||
+            { echo "cannot read the SPS of $name" >&2; exit 1; }
+    fi
+    IFS=, read -r cw ch left _ top _ _ <<<"${geometry[$hash]}"
+    right=$((cw - width - left)) bottom=$((ch - height - top))
+    if [ $right -lt 0 ] || [ $bottom -lt 0 ] || [ $((right % 2)) -ne 0 ] || [ $((bottom % 2)) -ne 0 ]; then
+        not_normalizable "$name (coded ${cw}x$ch) cannot be cropped to ${width}x$height in 4:2:0"
+    fi
+    crop[$name]="crop_left=$left:crop_right=$right:crop_top=$top:crop_bottom=$bottom"
+done
+
+# The extradata hash of each group of episodes (same extradata, same new
+# window) after the bitstream filters in $1 and tag $2, from its first
+# packet: episodes alike before end up alike after.
+declare -A expected=()
+sample_groups() {
+    local name hash key sample
+    declare -gA group_result=()
+    sample=$(mktemp "$dir/.normalize-sample-XXXXXX.mp4") || return 1
+    for name in "${sources[@]}"; do
+        IFS='|' read -r _ _ _ _ _ _ _ hash _ <<<"${info[$name]}"
+        key="$hash|${crop[$name]}"
+        if [ -z "${group_result[$key]:-}" ]; then
+            if ! ffmpeg -v error -nostdin -y -i "$(source_of "$name")" -map 0:v:0 -c copy -frames:v 1 \
+                -bsf:v "$1hevc_metadata=${crop[$name]}" -tag:v "$2" -f mp4 "$sample" ||
+                ! group_result[$key]=$(ffprobe -v error -show_data_hash sha256 -select_streams v:0 \
+                    -show_entries stream=extradata_hash -of csv=p=0 "$sample"); then
+                echo "hevc_metadata failed on $name" >&2
+                rm -f "$sample"
+                return 1
+            fi
+        fi
+        expected[$name]=${group_result[$key]}
+    done
+    rm -f "$sample"
+}
+# Cropping alone suffices when it leaves one decoder configuration.
+sample_groups "" hvc1 || exit 1
+configs=$(printf '%s\n' "${group_result[@]}" | sort -u | wc -l)
+if [ "$configs" -eq 1 ]; then
+    tag=hvc1 bsf_head=
+else
+    # A decoder that meets a deeper reorder or picture buffer mid-stream
+    # (FFmpeg's, for one) mistimes the frames around the switch, so the
+    # in-band form needs the same limits in every episode.
+    dpb_limits=$(for g in "${geometry[@]}"; do echo "${g#*,*,*,*,*,*,}"; done | sort -u | wc -l)
+    if [ "$dpb_limits" -ne 1 ]; then
+        not_normalizable "the masters' SPS differ in picture buffering or reordering limits"
+    fi
+    # hevc_mp4toannexb goes first: placed after hevc_metadata it inserts no
+    # parameter sets. hevc_metadata then crops the in-band SPS too.
+    tag=hev1 bsf_head=hevc_mp4toannexb,
+    sample_groups "$bsf_head" hev1 || exit 1
+fi
+echo "target ${width}x$height, $tag; $configs decoder configuration(s) after cropping" >&2
+
+# An episode is done when its file has the target size, tag and decoder
+# configuration: one rewritten earlier (its original kept), or, with hvc1, one
+# that needed no change. A re-encode left by reencode-episodes.sh has another
+# configuration, so it is rebuilt from its original.
+matches_target() {
+    local w h t hash
+    IFS='|' read -r _ _ _ _ w h t hash _ <<<"$2"
+    [ "$w" = "$width" ] && [ "$h" = "$height" ] && [ "$t" = "$tag" ] && [ "$hash" = "${expected[$1]}" ]
+}
+pending=()
+for name in "${episodes[@]}"; do
+    if [ -f "$orig/$name" ]; then
+        current=$(probe_file "$dir/$name") || current=
+        matches_target "$name" "$current" && continue
+    elif [ $tag = hvc1 ]; then
+        matches_target "$name" "${info[$name]}" && continue
+    fi
+    pending+=("$name")
+done
+echo "${#pending[@]} of ${#episodes[@]} episodes to rewrite, $jobs_max at a time" >&2
+
+stream_counts() {
+    ffprobe -v error -show_entries stream=codec_type,nb_frames -of csv=p=0 "$1"
+}
+video_timing() {
+    ffprobe -v error -select_streams v:0 -show_entries stream=start_time,duration -of csv=p=0 "$1"
+}
+# MD5 of every decoded frame, in output order, without timestamps.
+frame_hashes() {
+    ffmpeg -v error -nostdin -i "$1" -map 0:v:0 "${@:2}" -f framemd5 - | awk -F, '!/^#/ { print $NF }' | md5sum
+}
+
+# Runs as a background job; see reencode-episodes.sh for the signal handling.
+normalize_one() {
+    local name=$1 src tmp want got ff=
+    src=$(source_of "$name")
+    tmp=$dir/.$name.normalize.mp4
+    trap 'kill -TERM "$ff" 2>/dev/null; wait "$ff" 2>/dev/null; rm -f "$tmp"; exit 130' INT TERM
+    ffmpeg -v error -nostdin -y -i "$src" -map 0 -map_metadata 0 -c copy \
+        -bsf:v "${bsf_head}hevc_metadata=${crop[$name]}" -tag:v "$tag" -f mp4 "$tmp" &
+    ff=$!
+    if ! wait "$ff"; then
+        rm -f "$tmp"
+        echo "$name: ffmpeg failed" >&2
+        return 1
+    fi
+    want=$(stream_counts "$src") got=$(stream_counts "$tmp")
+    if [ "$want" != "$got" ]; then
+        rm -f "$tmp"
+        echo "$name: packet counts changed (source: ${want//$'\n'/ }; new: ${got//$'\n'/ })" >&2
+        return 1
+    fi
+    want=$(video_timing "$src") got=$(video_timing "$tmp")
+    if [ "$want" != "$got" ]; then
+        rm -f "$tmp"
+        echo "$name: video start/duration changed from $want to $got" >&2
+        return 1
+    fi
+    # The decoder can only switch to this episode's parameter sets if its
+    # first picture carries them.
+    if [ $tag = hev1 ] && ! ffmpeg -nostdin -v trace -i "$tmp" -map 0:v:0 -c copy -bsf:v trace_headers \
+        -frames:v 1 -f null - 2>&1 | awk '/trace_headers/ && /Packet:/ { p = 1 } p && /33\(SPS\)/ { f = 1 } END { exit !f }'; then
+        rm -f "$tmp"
+        echo "$name: no in-band SPS before the first picture" >&2
+        return 1
+    fi
+    # The decoder applies the original window first; the remaining crop
+    # comes off the right and bottom, as in the new window.
+    want=$(frame_hashes "$src" -vf "crop=$width:$height:0:0") got=$(frame_hashes "$tmp")
+    if [ "$want" != "$got" ] || [ "$got" = "$(printf '' | md5sum)" ]; then
+        rm -f "$tmp"
+        echo "$name: decoded frames differ from the original's" >&2
+        return 1
+    fi
+    trap '' INT TERM
+    if [ ! -f "$orig/$name" ]; then
+        mkdir -p "$orig" && mv "$dir/$name" "$orig/$name" || { rm -f "$tmp"; return 1; }
+    fi
+    mv "$tmp" "$dir/$name"
+}
+
+declare -A running=()
+failed=()
+done_count=0
+on_signal() {
+    for pid in "${!running[@]}"; do
+        kill -TERM "$pid" 2>/dev/null
+    done
+    wait
+    rm -f "$dir"/.第*集.mp4.normalize.mp4
+    echo "interrupted; re-run to resume" >&2
+    exit 130
+}
+trap on_signal INT TERM
+
+reap() {
+    local pid rc
+    wait -n -p pid "${!running[@]}"
+    rc=$?
+    done_count=$((done_count + 1))
+    if [ $rc -eq 0 ]; then
+        echo "[$done_count/${#pending[@]}] ${running[$pid]}" >&2
+    else
+        failed+=("${running[$pid]}")
+        echo "[$done_count/${#pending[@]}] ${running[$pid]} FAILED" >&2
+    fi
+    unset "running[$pid]"
+}
+
+start=$SECONDS
+for name in "${pending[@]}"; do
+    [ ${#running[@]} -lt "$jobs_max" ] || reap
+    normalize_one "$name" &
+    running[$!]=$name
+done
+while [ ${#running[@]} -gt 0 ]; do
+    reap
+done
+echo "rewrote $((${#pending[@]} - ${#failed[@]})) episode(s) in $((SECONDS - start))s" >&2
+if [ ${#failed[@]} -gt 0 ]; then
+    echo "failed: ${failed[*]}; re-run to retry them" >&2
+    exit 1
+fi
+
+# The merge compares these fields; with hev1 the decoder configuration may
+# differ, since each episode carries its own in-band.
+declare -A formats=()
+for name in "${episodes[@]}"; do
+    IFS='|' read -r codec profile pix tb w h t hash layout <<<"$(probe_file "$dir/$name")"
+    [ $tag = hev1 ] && hash=in-band
+    formats["$codec|$profile|$pix|$tb|$w|$h|$t|$hash|$layout"]+=" ${name%.mp4}"
+done
+if [ ${#formats[@]} -ne 1 ]; then
+    echo "the episodes still have ${#formats[@]} video formats; the merge will refuse them:" >&2
+    for format in "${!formats[@]}"; do
+        read -ra names <<<"${formats[$format]}"
+        echo "  ${#names[@]}: ${names[*]:0:8}$([ ${#names[@]} -le 8 ] || echo ' ...')" >&2
+    done
+    exit 1
+fi
+echo "all ${#episodes[@]} episodes now share one video format ($tag); re-run the download to merge them." >&2
+[ ! -d "$orig" ] || echo "originals are in $orig; delete them once the merged file looks right." >&2

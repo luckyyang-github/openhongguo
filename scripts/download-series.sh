@@ -14,16 +14,20 @@
 #
 # Each round is a plain `ohg download`, which skips episodes already on disk,
 # so a round only fetches what earlier rounds missed. When a merge stops on
-# mismatched video formats ("cannot stream-copy ..."), the script runs
-# scripts/reencode-episodes.sh on <dir>/<merged-name> (keeping original files
-# in <dir>/<merged-name>/originals/) and immediately runs another `ohg download`
-# round to merge. The loop stops when ohg exits 0 (all episodes saved and
+# mismatched video formats ("cannot stream-copy ..."), the script first runs
+# scripts/normalize-episodes.sh on <dir>/<merged-name>, which makes HEVC
+# episodes that differ by a few pixels or in their parameter sets mergeable
+# without re-encoding (no quality loss; original files kept in
+# <dir>/<merged-name>/originals/). Only when that reports the episodes need
+# re-encoding does it run scripts/reencode-episodes.sh (keeping original files
+# there too). Either way it immediately runs another `ohg download` round to
+# merge. The loop stops when ohg exits 0 (all episodes saved and
 # merged), on exit 2 (bad arguments), when every merged file already exists,
 # or on other merge errors (such as an episode shorter than the catalog says,
-# a failed verification, a failed re-encode, or formats that still cannot
-# stream-copy after re-encoding): those come from files already on disk, so
-# retrying cannot fix them. With --pick the series is chosen once up front;
-# every round then uses its ID.
+# a failed verification, a failed normalize or re-encode, or formats that
+# still cannot stream-copy after either): those come from files already on
+# disk, so retrying cannot fix them. With --pick the series is chosen once up
+# front; every round then uses its ID.
 #
 # Each merged file is checked against its episodes, which are then deleted
 # (ohg --delete-episodes); a merge over 150 episodes becomes several files,
@@ -32,6 +36,8 @@
 # Environment:
 #   OHG             ohg binary (default: bin/ohg in this repo, else ohg on PATH)
 #   REENCODE        re-encode script (default: scripts/reencode-episodes.sh); CQ, JOBS and SIZE pass through
+#   NORMALIZE       lossless normalize script (default: scripts/normalize-episodes.sh); JOBS and
+#                   MAX_CROP pass through; "none" goes straight to re-encoding
 #   MAX_ATTEMPTS    rounds before giving up; 0 = no limit (default 0)
 #   RETRY_DELAY     seconds between rounds, doubled each failure (default 60)
 #   MAX_DELAY       cap for RETRY_DELAY growth (default 900)
@@ -59,6 +65,7 @@ repo_root=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 ohg=${OHG:-$repo_root/bin/ohg}
 [ -x "$ohg" ] || ohg=$(command -v ohg) || { echo "ohg not found; run: go build -o bin/ohg ./cmd/ohg" >&2; exit 1; }
 reencode=${REENCODE:-$repo_root/scripts/reencode-episodes.sh}
+normalize=${NORMALIZE:-$repo_root/scripts/normalize-episodes.sh}
 for tool in ffmpeg ffprobe; do
     command -v "$tool" >/dev/null || { echo "$tool not found on PATH" >&2; exit 1; }
 done
@@ -157,10 +164,30 @@ child=
 tee_out=
 tee_err=
 reencoded=0
-# ohg, reencode-episodes.sh and sleep run in the background and are waited on,
+normalized=0
+# Runs a step on the episode directory ($1) as a waited-on background job, so
+# a signal reaches on_signal at once, holding a lock on the directory so two
+# runs never rewrite the same episodes.
+run_locked() {
+    local lock=$1 rc
+    shift
+    (
+        if command -v flock >/dev/null 2>&1; then
+            exec 9<"$lock" || exit 1
+            flock 9 || exit 1
+        fi
+        exec "$@"
+    ) &
+    child=$!
+    wait "$child"
+    rc=$?
+    child=
+    return $rc
+}
+# ohg, the normalize and re-encode scripts and sleep run in the background and are waited on,
 # so a signal reaches this trap at once. Non-interactive bash starts background
 # jobs with SIGINT ignored, hence forwarding TERM, which ohg and
-# reencode-episodes.sh handle like Ctrl-C.
+# both scripts handle like Ctrl-C.
 on_signal() {
     [ -n "$child" ] && kill -TERM "$child" 2>/dev/null && wait "$child" 2>/dev/null
     [ -n "$tee_out" ] && kill -TERM "$tee_out" 2>/dev/null
@@ -206,12 +233,18 @@ while :; do
             echo "merge still cannot stream-copy after re-encoding (see above); fix the episodes, then re-run" >&2
             exit "$rc"
         fi
+        if [ $normalized -eq 1 ]; then
+            echo "merge still cannot stream-copy after normalizing (see above); fix the episodes, then re-run" >&2
+            exit "$rc"
+        fi
         if [ "$max_attempts" -gt 0 ] && [ "$attempt" -ge "$max_attempts" ]; then
             echo "giving up after $attempt round(s) (last exit $rc)" >&2
             exit "$rc"
         fi
-        # The episodes came from different masters; re-encode them to one
-        # format on the GPU so the next round can stream-copy and merge them.
+        # The episodes came from different masters. First try to make them
+        # mergeable without re-encoding; when that cannot work, re-encode
+        # them to one format on the GPU. Either way the next round can
+        # stream-copy and merge them.
         # Read the episode directory from ohg's per-episode progress lines,
         # which carry the resolved series title when --dir is unset.
         episode_path=$(awk -F'\t' '$1 ~ /^[0-9]+$/ && NF >= 3 && ($NF == "exists" || $NF ~ /^[0-9]+$/) {
@@ -237,25 +270,35 @@ while :; do
         fi
         case $episode_dir in -*) episode_dir=./$episode_dir ;; esac
         if [ -z "$episode_dir" ] || [ ! -d "$episode_dir" ]; then
-            echo "cannot locate the episode directory to re-encode${episode_dir:+ ($episode_dir)}" >&2
+            echo "cannot locate the episode directory to normalize or re-encode${episode_dir:+ ($episode_dir)}" >&2
             exit "$rc"
+        fi
+        if [ "$normalize" != none ]; then
+            if [ ! -x "$normalize" ]; then
+                echo "normalize script not found: $normalize" >&2
+                exit 1
+            fi
+            echo "=== episodes' video formats differ; normalizing $episode_dir without re-encoding ===" >&2
+            run_locked "$episode_dir" "$normalize" "$episode_dir"
+            normalize_rc=$?
+            if [ $normalize_rc -eq 0 ]; then
+                normalized=1
+                echo "=== normalize complete; resuming merge ===" >&2
+                continue
+            fi
+            # Exit 3: the episodes need re-encoding and were left untouched.
+            if [ $normalize_rc -ne 3 ]; then
+                echo "normalize failed (exit $normalize_rc); fix the issue above, then re-run" >&2
+                exit "$normalize_rc"
+            fi
         fi
         if [ ! -x "$reencode" ]; then
             echo "re-encode script not found: $reencode" >&2
             exit 1
         fi
         echo "=== episodes' video formats differ; re-encoding $episode_dir ===" >&2
-        (
-            if command -v flock >/dev/null 2>&1; then
-                exec 9<"$episode_dir" || exit 1
-                flock 9 || exit 1
-            fi
-            exec "$reencode" "$episode_dir"
-        ) &
-        child=$!
-        wait "$child"
+        run_locked "$episode_dir" "$reencode" "$episode_dir"
         reencode_rc=$?
-        child=
         if [ $reencode_rc -ne 0 ]; then
             echo "re-encode failed (exit $reencode_rc); fix the issue above, then re-run" >&2
             exit "$reencode_rc"

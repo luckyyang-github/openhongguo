@@ -63,11 +63,13 @@ func envWithOverrides(overrides map[string]string) []string {
 	}
 	// Clear wrapper configuration inherited from the developer's environment so tests stay deterministic.
 	for _, key := range []string{
-		"OHG", "REENCODE", "MAX_ATTEMPTS", "RETRY_DELAY", "MAX_DELAY",
-		"RETRY_FOR", "KEEP_PROXY", "KEEP_EPISODES", "CQ", "JOBS", "SIZE",
+		"OHG", "REENCODE", "NORMALIZE", "MAX_ATTEMPTS", "RETRY_DELAY", "MAX_DELAY",
+		"RETRY_FOR", "KEEP_PROXY", "KEEP_EPISODES", "CQ", "JOBS", "SIZE", "MAX_CROP",
 	} {
 		delete(merged, key)
 	}
+	// Tests of the re-encode path go straight to it unless they set NORMALIZE.
+	merged["NORMALIZE"] = "none"
 	for k, v := range overrides {
 		merged[k] = v
 	}
@@ -471,6 +473,99 @@ touch %s
 	})
 }
 
+// A format mismatch first runs the lossless normalize step; only its exit 3
+// (episodes left untouched, re-encoding needed) leads to re-encoding.
+func TestDownloadSeriesNormalizesBeforeReencoding(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash is not installed")
+	}
+	scriptPath, err := filepath.Abs("../../scripts/download-series.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	basePath := makeStubBinDir(t) + string(os.PathListSeparator) + os.Getenv("PATH")
+	for _, tc := range []struct {
+		name          string
+		normalizeExit int
+		alwaysFail    bool
+		wantExit      int
+		wantReencode  string
+		wantStderr    string
+	}{
+		{name: "normalized episodes merge without re-encoding", normalizeExit: 0, wantStderr: "=== normalize complete; resuming merge ==="},
+		{name: "exit 3 falls back to re-encoding", normalizeExit: 3, wantReencode: "1", wantStderr: "=== re-encode complete; resuming merge ==="},
+		{name: "still mismatched after normalizing stops", normalizeExit: 0, alwaysFail: true, wantExit: 1, wantStderr: "still cannot stream-copy after normalizing"},
+		{name: "normalize failure stops", normalizeExit: 1, wantExit: 1, wantStderr: "normalize failed (exit 1)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := t.TempDir()
+			stateDir := t.TempDir()
+			ohgPath := filepath.Join(stateDir, "stub-ohg")
+			normalizePath := filepath.Join(stateDir, "stub-normalize")
+			reencodePath := filepath.Join(stateDir, "stub-reencode")
+			ohgCount := filepath.Join(stateDir, "ohg-count")
+			normalizeLog := filepath.Join(stateDir, "normalize-args")
+			reencodeCount := filepath.Join(stateDir, "reencode-count")
+			alwaysFail := "0"
+			if tc.alwaysFail {
+				alwaysFail = "1"
+			}
+			writeExecutable(t, ohgPath, fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+count=0
+[ -f %[1]s ] && count=$(cat %[1]s)
+count=$((count + 1))
+printf '%%s' "$count" > %[1]s
+if [ "$count" -eq 1 ] || [ %[2]s = 1 ]; then
+    mkdir -p out/第7季
+    : > out/第7季/第001集.mp4
+    printf '1\tout/第7季/第001集.mp4\texists\n'
+    echo "ohg: cannot stream-copy 第001集.mp4 and 第002集.mp4: their stream formats differ" >&2
+    exit 1
+fi
+`, shellSingleQuote(ohgCount), alwaysFail))
+			writeExecutable(t, normalizePath, fmt.Sprintf("#!/usr/bin/env bash\nprintf '%%s\\n' \"$1\" >> %s\nexit %d\n",
+				shellSingleQuote(normalizeLog), tc.normalizeExit))
+			writeExecutable(t, reencodePath, fmt.Sprintf(`#!/usr/bin/env bash
+count=0
+[ -f %[1]s ] && count=$(cat %[1]s)
+printf '%%s' $((count + 1)) > %[1]s
+`, shellSingleQuote(reencodeCount)))
+
+			cmd := exec.Command("bash", scriptPath, "7684198070774402110", "第7季", "--dir", "out")
+			cmd.Dir = workDir
+			cmd.Env = envWithOverrides(map[string]string{
+				"PATH":      basePath,
+				"OHG":       ohgPath,
+				"NORMALIZE": normalizePath,
+				"REENCODE":  reencodePath,
+			})
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			exit := 0
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				exit = exitErr.ExitCode()
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if exit != tc.wantExit {
+				t.Fatalf("exit %d, want %d\nstderr:\n%s", exit, tc.wantExit, stderr.String())
+			}
+			if got, _ := os.ReadFile(normalizeLog); string(got) != "out/第7季\n" {
+				t.Fatalf("normalize args = %q, want one run on out/第7季", got)
+			}
+			if got, _ := os.ReadFile(reencodeCount); string(got) != tc.wantReencode {
+				t.Fatalf("re-encode runs = %q, want %q", got, tc.wantReencode)
+			}
+			if !strings.Contains(stderr.String(), tc.wantStderr) {
+				t.Fatalf("stderr missing %q:\n%s", tc.wantStderr, stderr.String())
+			}
+		})
+	}
+}
+
 func TestDownloadSeriesAutoReencodesEndToEndGPU(t *testing.T) {
 	for _, tool := range []string{"bash", "ffmpeg", "ffprobe"} {
 		if _, err := exec.LookPath(tool); err != nil {
@@ -640,6 +735,10 @@ func TestDownloadSeriesAutoReencodesEndToEndGPU(t *testing.T) {
 
 	workDir := t.TempDir()
 	configDir := t.TempDir()
+	normalizePath, err := filepath.Abs("../../scripts/normalize-episodes.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command("bash", scriptPath, seriesID, "第1季")
 	cmd.Dir = workDir
 	cmd.Env = envWithOverrides(map[string]string{
@@ -649,6 +748,9 @@ func TestDownloadSeriesAutoReencodesEndToEndGPU(t *testing.T) {
 		"OHG_SIGNER_URL":      "",
 		"OHG_CONFIG_DIR":      configDir,
 		"JOBS":                "2",
+		// The real lossless step runs first and declines: the episodes'
+		// time bases differ (25 and 30 fps).
+		"NORMALIZE": normalizePath,
 	})
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -659,6 +761,7 @@ func TestDownloadSeriesAutoReencodesEndToEndGPU(t *testing.T) {
 
 	for _, want := range []string{
 		"cannot stream-copy",
+		"cannot normalize without re-encoding",
 		"re-encoding Fixture Mixed Masters/第1季",
 		"done in 2 round(s)",
 	} {
