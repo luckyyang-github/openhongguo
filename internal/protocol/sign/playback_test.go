@@ -128,8 +128,8 @@ func TestSignPlaybackPOSTShape(t *testing.T) {
 	body := []byte(`{"req_type":1}`)
 	_, headers := SignPlaybackPOST("/novel/player/video_model/v1/", pairs, 1_700_000_000_123, "7000000000000000001", "7.3.9.32", body, ent)
 
-	if _, ok := headers["x-medusa"]; ok {
-		t.Fatal("playback request must not carry x-medusa")
+	if headers["x-medusa"] == "" {
+		t.Fatal("playback request must carry x-medusa")
 	}
 	for _, h := range []string{"x-argus", "x-ladon", "x-gorgon", "x-helios", "x-khronos"} {
 		if headers[h] == "" {
@@ -143,5 +143,17 @@ func TestSignPlaybackPOSTShape(t *testing.T) {
 	}
 	if headers["x-ss-stub"] == "" {
 		t.Fatal("POST must keep x-ss-stub")
+	}
+}
+
+func TestArgusDeviceModelFollowsTheQuery(t *testing.T) {
+	// The golden vectors above cover the fallback through the whole envelope;
+	// a query differing only in device_type also changes the query hash in
+	// field 14, so the model is checked here rather than by comparing headers.
+	if got := argusDeviceModel("aid=8662&device_type=23127PN0CC&device_id=1"); got != "23127PN0CC" {
+		t.Fatalf("model = %q, want the query's device_type", got)
+	}
+	if got := argusDeviceModel("aid=8662&device_id=1"); got != "NX551J" {
+		t.Fatalf("model = %q, want the NX551J fallback", got)
 	}
 }
