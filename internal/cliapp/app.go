@@ -101,7 +101,13 @@ func Run(ctx context.Context, args []string, d Dependencies) int {
 		fmt.Fprintln(d.Stderr, "ohg:", err)
 		return ExitUsage
 	}
-	err := dispatch(ctx, args, d)
+	args, newDevice, err := takeNewDevice(args)
+	if err == nil && newDevice {
+		err = discardDevice(ctx, args, d)
+	}
+	if err == nil {
+		err = dispatch(ctx, args, d)
+	}
 	if err == nil {
 		return ExitOK
 	}
@@ -133,8 +139,69 @@ func rejectAccountFlags(args []string) error {
 	return nil
 }
 
+// takeNewDevice removes the global --new-device flag from args. It is
+// accepted anywhere before a "--", so it can follow any command's own flags
+// (download-series.sh appends caller flags after its own).
+func takeNewDevice(args []string) ([]string, bool, error) {
+	kept := make([]string, 0, len(args))
+	found := false
+	for i, arg := range args {
+		if arg == "--" {
+			kept = append(kept, args[i:]...)
+			break
+		}
+		switch {
+		case arg == "--new-device":
+			found = true
+		case strings.HasPrefix(arg, "--new-device="):
+			return nil, false, usage("--new-device takes no value")
+		default:
+			kept = append(kept, arg)
+		}
+	}
+	return kept, found, nil
+}
+
+// Command names the subcommand args run, past a global --new-device, so
+// main can configure the client for it before Run (download keeps one device
+// for the whole batch).
+func Command(args []string) string {
+	kept, _, err := takeNewDevice(args)
+	if err != nil || len(kept) == 0 {
+		return ""
+	}
+	return kept[0]
+}
+
+// discardDevice drops the saved anonymous device before the command runs, as
+// `ohg device reset` does; the command's first request registers a new one.
+// This is the manual switch for a device the service has started refusing:
+// batch downloads never replace the device on their own.
+func discardDevice(ctx context.Context, args []string, d Dependencies) error {
+	if isHelp(args) {
+		return nil
+	}
+	if args[0] == "device" {
+		// device show would only find the profile just deleted, and
+		// device reset is this same step; refuse before deleting anything.
+		return usage("--new-device does not combine with device; use ohg device reset")
+	}
+	if d.Profiles == nil {
+		return errors.New("profile store is not configured")
+	}
+	if err := d.Profiles.Reset(ctx); err != nil {
+		return err
+	}
+	fmt.Fprintln(d.Stderr, "ohg: discarded the anonymous device; the next request registers a new one")
+	return nil
+}
+
+func isHelp(args []string) bool {
+	return len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help"
+}
+
 func dispatch(ctx context.Context, args []string, d Dependencies) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+	if isHelp(args) {
 		fmt.Fprintln(d.Stdout, helpText)
 		return nil
 	}
@@ -227,6 +294,11 @@ const helpText = `ohg — anonymous short-drama catalog and playback
   ohg device reset
 
 Every command is anonymous. There is no login.
+
+--new-device, given to any command but device, first discards the
+anonymous device (like ohg device reset); the command then registers a new
+one. Use it when playback keeps answering "anonymous response was empty":
+download never replaces the device on its own.
 
 play, download and danmaku take a series ID or a title. A title is searched
 and the best match is used; --pick lists the matches to choose from.

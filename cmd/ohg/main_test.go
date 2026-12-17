@@ -32,12 +32,16 @@ func TestDownloadKeepsGuestProfileOnEmptyPlayback(t *testing.T) {
 	t.Setenv("OHG_API_ORIGIN", server.URL)
 	t.Setenv("OHG_REGISTER_ORIGIN", server.URL)
 	t.Setenv("OHG_SIGNER_URL", "")
-	t.Setenv("OHG_CONFIG_DIR", t.TempDir())
 	args := os.Args
 	t.Cleanup(func() { os.Args = args })
-	os.Args = []string{"ohg", "download", "7100000000000101", "--episodes", "1", "--dir", t.TempDir()}
-	if code := run(); code != cliapp.ExitUnavailable || registrations.Load() != 1 {
-		t.Fatalf("exit %d, registered %d times", code, registrations.Load())
+	// A leading --new-device must not hide that this is a download.
+	for _, lead := range [][]string{nil, {"--new-device"}} {
+		registrations.Store(0)
+		t.Setenv("OHG_CONFIG_DIR", t.TempDir())
+		os.Args = append(append([]string{"ohg"}, lead...), "download", "7100000000000101", "--episodes", "1", "--dir", t.TempDir())
+		if code := run(); code != cliapp.ExitUnavailable || registrations.Load() != 1 {
+			t.Fatalf("%q: exit %d, registered %d times", os.Args[1:], code, registrations.Load())
+		}
 	}
 }
 

@@ -47,7 +47,7 @@ func run() int {
 		SignerToken:   os.Getenv("OHG_SIGNER_TOKEN"),
 		RetryAttempts: 3,
 	}
-	if len(os.Args) > 1 && os.Args[1] == "download" {
+	if cliapp.Command(os.Args[1:]) == "download" {
 		// A batch can span a playback outage. Keep its profile stable across
 		// episodes so that workers do not replace a shared profile on empty responses.
 		opts.DeviceResets = sdk.Int(0)

@@ -33,6 +33,11 @@
 # (ohg --delete-episodes); a merge over 150 episodes becomes several files,
 # such as <merged-name>_第001-150集.mp4.
 #
+# --new-device discards the anonymous device once, before the first round
+# (ohg device reset), so the run registers a new one. Use it when every
+# episode fails with "anonymous response was empty": ohg download never
+# replaces the device on its own, so retry rounds cannot fix a refused one.
+#
 # Environment:
 #   OHG             ohg binary (default: bin/ohg in this repo, else ohg on PATH)
 #   REENCODE        re-encode script (default: scripts/reencode-episodes.sh); CQ, JOBS and SIZE pass through
@@ -60,6 +65,20 @@ done
 # ohg checks the name (a plain file name) and places it in the download dir.
 merge_name=$2
 set -- "$1" "${@:3}"
+# --new-device acts once, below; handed to every round it would register a
+# new device on each retry. After a "--" it is an operand and stays.
+new_device=0
+kept=() after_dashdash=0
+for arg in "$@"; do
+    if [ $after_dashdash -eq 0 ]; then
+        case $arg in
+        --) after_dashdash=1 ;;
+        --new-device) new_device=1; continue ;;
+        esac
+    fi
+    kept+=("$arg")
+done
+set -- "${kept[@]}"
 
 repo_root=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 ohg=${OHG:-$repo_root/bin/ohg}
@@ -75,6 +94,11 @@ done
 if [ "${KEEP_PROXY:-0}" != 1 ]; then
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY ftp_proxy FTP_PROXY
     export no_proxy='*' NO_PROXY='*'
+fi
+
+if [ $new_device -eq 1 ]; then
+    echo "=== discarding the anonymous device; the next request registers a new one ===" >&2
+    "$ohg" device reset || exit $?
 fi
 
 max_attempts=${MAX_ATTEMPTS:-0}

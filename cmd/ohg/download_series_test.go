@@ -940,3 +940,60 @@ exit 1
 		})
 	}
 }
+
+func TestDownloadSeriesNewDeviceResetsOnceBeforeTheFirstRound(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash is not installed")
+	}
+	scriptPath, err := filepath.Abs("../../scripts/download-series.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	stateDir := t.TempDir()
+	ohgPath := filepath.Join(stateDir, "stub-ohg")
+	logFile := filepath.Join(stateDir, "ohg-calls")
+
+	// Logs every call; the first download round fails as a refused device
+	// does, so a second round shows whether the reset is repeated.
+	writeExecutable(t, ohgPath, fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> %s
+[ "$1" = download ] || exit 0
+if [ "$(grep -c '^download' %s)" -eq 1 ]; then
+    echo "ohg: episode 1: openhongguo: anonymous response was empty" >&2
+    echo "ohg: 1 of 1 episodes failed; missing episodes: 1" >&2
+    exit 1
+fi
+printf 'merged\tout/第11季.mp4\t1 episodes\n'
+`, shellSingleQuote(logFile), shellSingleQuote(logFile)))
+
+	cmd := exec.Command("bash", scriptPath, "7718447843735784510", "第11季", "--dir", "out", "--new-device")
+	cmd.Dir = workDir
+	cmd.Env = envWithOverrides(map[string]string{
+		"PATH":        makeStubBinDir(t) + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"OHG":         ohgPath,
+		"RETRY_DELAY": "1",
+	})
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("download-series.sh failed: %v\nstderr:\n%s", err, stderr.String())
+	}
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(calls) != 3 || calls[0] != "device reset" {
+		t.Fatalf("ohg calls:\n%s", raw)
+	}
+	for _, call := range calls[1:] {
+		if !strings.HasPrefix(call, "download ") || strings.Contains(call, "--new-device") {
+			t.Fatalf("round got %q; want a download without --new-device\nall calls:\n%s", call, raw)
+		}
+	}
+	if !strings.Contains(stderr.String(), "discarding the anonymous device") {
+		t.Fatalf("stderr missing the reset notice:\n%s", stderr.String())
+	}
+}

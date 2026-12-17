@@ -148,6 +148,7 @@ scripts/download-series.sh "https://hongguoduanju.com/detail?series_id=${SERIES_
 - 默认加上 `--delete-episodes`：每个合并文件校验通过后删除对应分集。设 `KEEP_EPISODES=1` 保留分集。
 - 全部合并文件都已存在时立即停止，不再下载。
 - 带 `--pick` 时只在启动时选一次，之后每轮都用选中的剧 ID。
+- 带 `--new-device` 时只在第一轮之前换一次匿名设备（等同 `ohg device reset`），之后各轮沿用新设备。每集都报 `anonymous response was empty` 时用它：`ohg download` 不会自己换设备，重跑多少轮也救不回被服务端拒绝的设备。
 - 脚本收到 Ctrl-C 或 `kill` 时，会把信号转发给正在运行的下载、无损处理或重编码，然后退出。
 - 默认清除 `http_proxy` 等代理变量，所有请求直连。设 `KEEP_PROXY=1` 保留代理。
 - 直连要求 `ffmpeg` 能自行解析域名。完全静态链接的 glibc 版 FFmpeg（例如 johnvansickle.com 的构建）解析 DNS 时会段错误。应改用动态链接的版本，例如发行版软件包或 conda-forge 的 `ffmpeg`。
@@ -337,6 +338,8 @@ scripts/reencode-episodes.sh 下载目录
 |---|---|
 | `ohg device show` | 显示当前的匿名设备 |
 | `ohg device reset` | 注册一台新的匿名设备 |
+
+除 `device` 外，任何命令都可以加 `--new-device`，先丢弃当前匿名设备再执行，命令的第一个请求会注册新设备。例如 `ohg download <剧> --new-device ...`。批量下载遇到空播放响应时保留原设备、不会自动换，服务端开始拒绝某台设备后（所有分集都报 `anonymous response was empty`，换剧也一样）需要用它或 `ohg device reset` 手动换。`--new-device` 不接受取值，写在 `--` 之后时按普通参数处理。
 
 匿名设备在以下位置使用同一个手机型号：注册请求、每个请求的设备参数和 User-Agent。
 
