@@ -743,10 +743,12 @@ func parseSeriesPayload(payload wireSeriesPayload) (*model.Series, []model.Episo
 //
 // TTVideoEngine 模型位于旧响应的 data.video_model，或 V5 响应的
 // data["1004"][episodeID].video_model / data[episodeID].video_model。
-// A representation is marked protected when it carries encrypt_info,
-// gear_des_key, spade_a, kid, check_info, encryption_method, or encrypt=true.
-// Keys and per-segment check data are used only to set Protected; they are
-// never copied into the returned model.
+// A representation is marked protected when it carries encrypt_info, spade_a,
+// kid, encryption_method, encrypt=true, or a gear_des_key whose field 1 is
+// "encrypt"; see playbackItem.protection. The model is Protected when any of
+// its representations is, so a caller that picks an encrypted one always
+// derives the key. Keys are used only to set Protected; they are never copied
+// into a stream.
 func ParsePlayback(raw []byte, episodeID string) (*model.Playback, error) {
 	var env struct {
 		Code    flexString                 `json:"code"`
@@ -867,7 +869,10 @@ func ParsePlayback(raw []byte, episodeID string) (*model.Playback, error) {
 		return nil, fmt.Errorf("playback model unavailable")
 	}
 	out.AudioURL = audioURL
-	out.Protected = protected == len(out.Streams)
+	// Any, not all: with "all", a model mixing clear and encrypted
+	// representations reads as clear, and picking an encrypted one would save
+	// it undecrypted. Callers decide per selected stream (Stream.Protected).
+	out.Protected = protected > 0
 	return out, nil
 }
 
@@ -918,7 +923,6 @@ type playbackItem struct {
 	GearDESKey  string          `json:"gear_des_key"`
 	SpadeA      string          `json:"spade_a"`
 	Kid         string          `json:"kid"`
-	CheckInfo   json.RawMessage `json:"check_info"`
 	Encryption  string          `json:"encryption_method"`
 	Definition  string          `json:"definition"`
 	Quality     string          `json:"quality"`
@@ -996,6 +1000,13 @@ func (it playbackItem) wrappedKey() string {
 
 // protection reads the shipped client's encryption markers.
 // It returns only the scheme name, never key material.
+//
+// gear_des_key and check_info come on clear representations too, so their
+// presence is not a marker: a clear episode (2026-12-18, motion comic
+// 7703877097659304984 episode 305) carried gear_des_key "0:MP4|1:normal|..."
+// and a check_info of byte ranges, with no encrypt_info, and its MP4 had no
+// encv/sinf/tenc boxes. Encrypted neighbours carry encrypt_info and
+// "1:encrypt". Only gear_des_key's field 1 counts.
 func (it playbackItem) protection() (bool, string) {
 	method := strings.TrimSpace(it.Encryption)
 	if raw := nonEmptyJSON(it.EncryptInfo); len(raw) > 0 && raw[0] == '{' {
@@ -1017,16 +1028,24 @@ func (it playbackItem) protection() (bool, string) {
 		// A non-object marker such as "protected" still marks the stream.
 		return true, method
 	}
-	if it.GearDESKey != "" || it.SpadeA != "" || it.Kid != "" || method != "" {
+	if it.SpadeA != "" || it.Kid != "" || method != "" || gearEncrypted(it.GearDESKey) {
 		return true, method
 	}
 	if jsonTruthy(it.Encrypt) {
 		return true, method
 	}
-	if len(nonEmptyJSON(it.CheckInfo)) > 0 {
-		return true, method
-	}
 	return false, method
+}
+
+// gearEncrypted reports a gear_des_key such as "0:MP4|1:encrypt|2:h265_hvc1"
+// whose field 1 names encryption; clear representations carry "1:normal".
+func gearEncrypted(gear string) bool {
+	for _, field := range strings.Split(gear, "|") {
+		if name, value, ok := strings.Cut(field, ":"); ok && strings.TrimSpace(name) == "1" {
+			return strings.HasPrefix(strings.ToLower(strings.TrimSpace(value)), "encr")
+		}
+	}
+	return false
 }
 
 // playbackItems accepts video_list as an array or as an object keyed by

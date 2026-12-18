@@ -451,7 +451,8 @@ export interface Playback {
    */
   expires_at?: number;
   /**
-   * Protected 标记加密的分集；参见 Stream.Protected。
+   * Protected marks a model with at least one encrypted representation.
+   * Whether to decrypt is decided by the selected Stream.Protected.
    */
   protected: boolean;
   streams: Stream[];

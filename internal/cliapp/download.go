@@ -532,8 +532,10 @@ func downloadEpisode(ctx context.Context, d Dependencies, rotation *deviceRotati
 	if err != nil {
 		return 0, false, usage("%s", err.Error())
 	}
+	// The selected representation decides: a model may mix clear and
+	// encrypted ones (Playback.Protected means any is encrypted).
 	key := ""
-	if pb.Protected {
+	if stream.Protected {
 		k, err := sdk.ContentKey(pb)
 		if err != nil {
 			return 0, false, drmError(pb)
@@ -546,7 +548,7 @@ func downloadEpisode(ctx context.Context, d Dependencies, rotation *deviceRotati
 	}
 	defer cleanup()
 	written, err = withBackup(ctx, d, stream, func(url string) (int64, error) {
-		n, err := saveStream(ctx, d, stream.Codec, url, pb.AudioURL, key, pb.Protected, part, 0)
+		n, err := saveStream(ctx, d, stream.Codec, url, pb.AudioURL, key, stream.Protected, part, 0)
 		if err != nil {
 			return n, err
 		}

@@ -242,19 +242,21 @@ func playResolved(ctx context.Context, d Dependencies, episode model.Episode, pl
 	if err != nil {
 		return media.Result{}, usage("%s", err.Error())
 	}
-	if playback.Protected && key == "" && !f.noDecrypt {
+	// The selected representation decides: a model may mix clear and
+	// encrypted ones (Playback.Protected means any is encrypted).
+	if stream.Protected && key == "" && !f.noDecrypt {
 		if k, err := sdk.ContentKey(playback); err == nil {
 			key = k.Hex
 		}
 	}
-	if key != "" && !playback.Protected {
+	if key != "" && !stream.Protected {
 		return media.Result{}, usage("episode %d is not encrypted; drop --key", episode.Number)
 	}
 	if f.json {
 		if err := printValue(d.Stdout, playback, true); err != nil {
 			return media.Result{}, err
 		}
-		if playback.Protected && key == "" {
+		if stream.Protected && key == "" {
 			return media.Result{}, drmError(playback)
 		}
 		return media.Result{}, nil
@@ -269,7 +271,7 @@ func playResolved(ctx context.Context, d Dependencies, episode model.Episode, pl
 		}
 		return media.Result{}, nil
 	}
-	if playback.Protected && key == "" {
+	if stream.Protected && key == "" {
 		return media.Result{}, drmError(playback)
 	}
 	if d.Media == nil {
@@ -277,7 +279,7 @@ func playResolved(ctx context.Context, d Dependencies, episode model.Episode, pl
 	}
 	if f.download != "" {
 		written, err := withBackup(ctx, d, stream, func(url string) (int64, error) {
-			return saveStream(ctx, d, stream.Codec, url, playback.AudioURL, key, playback.Protected, f.download, f.preview)
+			return saveStream(ctx, d, stream.Codec, url, playback.AudioURL, key, stream.Protected, f.download, f.preview)
 		})
 		if err != nil {
 			return media.Result{}, err

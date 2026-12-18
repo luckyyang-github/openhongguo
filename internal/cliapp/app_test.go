@@ -565,6 +565,11 @@ func (m *fakeMedia) Save(_ context.Context, url, path string) (int64, error) {
 	defer m.mu.Unlock()
 	m.savedURL = url
 	m.savedPath = path
+	if m.writeFiles && m.err == nil {
+		if err := os.WriteFile(path, []byte("mp4"), 0o644); err != nil {
+			return 0, err
+		}
+	}
 	return m.written, m.err
 }
 
@@ -1311,6 +1316,43 @@ func TestDownloadTranscodesByteVC2Episode(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "第001集.mp4")); err != nil {
 		t.Fatalf("expected downloaded file: %v", err)
+	}
+}
+
+// The selected representation decides decryption: in a model mixing clear
+// and encrypted ones, the clear one is saved as is and the encrypted one is
+// decrypted with the model's key.
+func TestDownloadDecidesDecryptionPerSelectedStream(t *testing.T) {
+	mixed := func() *model.Playback {
+		return &model.Playback{
+			EpisodeID:   "7100000000000201",
+			Protected:   true,
+			KeyMaterial: "nLwSxG6JI85zhT//c7AK4HauO+lzrg7TdZwO0XWrP+J0pDypqQ==",
+			Streams: []model.Stream{
+				{Definition: "360p", Codec: "bytevc1", URL: "https://media.invalid/clear.mp4"},
+				{Definition: "1080p", Codec: "bytevc1", URL: "https://media.invalid/enc.mp4", Protected: true, Encryption: "cenc-aes-ctr"},
+			},
+		}
+	}
+	for _, tc := range []struct {
+		quality, saved, decrypted, key string
+	}{
+		{"360p", "https://media.invalid/clear.mp4", "", ""},
+		{"1080p", "", "https://media.invalid/enc.mp4", "1be760855c48a8c86000eeb8c5bb1010"},
+	} {
+		t.Run(tc.quality, func(t *testing.T) {
+			svc := &playService{episodes: playFixtures(), playback: mixed(), playErr: sdk.ErrDRMProtected}
+			media := &fakeMedia{writeFiles: true, written: 4096}
+			var errOut bytes.Buffer
+			deps := Dependencies{Service: svc, Media: media, Stdout: io.Discard, Stderr: &errOut}
+			args := []string{"download", "7100000000000101", "--episodes", "1", "--no-merge", "--quality", tc.quality, "--dir", t.TempDir()}
+			if code := Run(context.Background(), args, deps); code != ExitOK {
+				t.Fatalf("exit %d, stderr: %s", code, errOut.String())
+			}
+			if media.savedURL != tc.saved || media.decryptURL != tc.decrypted || media.decryptKey != tc.key {
+				t.Fatalf("saved=%q decrypted=%q key=%q", media.savedURL, media.decryptURL, media.decryptKey)
+			}
+		})
 	}
 }
 

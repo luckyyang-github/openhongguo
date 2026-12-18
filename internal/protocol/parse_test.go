@@ -329,6 +329,52 @@ func TestParsePlaybackAcceptsObjectModelAndKeyedList(t *testing.T) {
 	}
 }
 
+// A clear episode still carries gear_des_key ("1:normal") and check_info
+// byte ranges; neither marks encryption (shape seen 2026-12-18).
+func TestParsePlaybackClearDespiteGearAndCheckInfo(t *testing.T) {
+	raw := []byte(`{"code":0,"data":{"7100000000000201":{"video_model":"{\"status\":10,\"video_id\":\"v-clear\",\"video_list\":[{\"main_url\":\"https://media.invalid/clear-360.mp4\",\"check_info\":{\"check_info\":\"c:0-51463-6d4a|d:0-1024893-7e1d\"},\"gear_des_key\":\"0:MP4|1:normal|2:h265_hvc1|4:360p|5:normal\",\"video_meta\":{\"definition\":\"360p\",\"codec_type\":\"bytevc1\"}}]}"}}}`)
+	playback, err := ParsePlayback(raw, "7100000000000201")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if playback.Protected || playback.Streams[0].Protected || playback.KeyMaterial != "" {
+		t.Fatalf("clear model read as protected: %+v", playback)
+	}
+}
+
+func TestParsePlaybackGearEncryptMarksProtection(t *testing.T) {
+	raw := []byte(`{"code":0,"data":{"video_model":{"video_list":[{"main_url":"https://media.invalid/e.mp4","gear_des_key":"0:MP4|1:encrypt|2:h265_hvc1","video_meta":{"definition":"360p"}}]}}}`)
+	playback, err := ParsePlayback(raw, "7100000000000201")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !playback.Protected || !playback.Streams[0].Protected {
+		t.Fatalf("gear 1:encrypt not protected: %+v", playback)
+	}
+}
+
+// A model mixing clear and encrypted representations is Protected and keeps
+// the wrapped key, so a caller picking the encrypted one can decrypt it.
+func TestParsePlaybackMixedRepresentations(t *testing.T) {
+	raw := []byte(`{"code":0,"data":{"video_model":{"video_list":[` +
+		`{"main_url":"https://media.invalid/c.mp4","gear_des_key":"0:MP4|1:normal","video_meta":{"definition":"360p"}},` +
+		`{"main_url":"https://media.invalid/e.mp4","encrypt_info":{"encrypt":true,"encryption_method":"cenc-aes-ctr","kid":"fixture-kid","spade_a":"fixture-spade"},"video_meta":{"definition":"720p"}}]}}}`)
+	playback, err := ParsePlayback(raw, "7100000000000201")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !playback.Protected || playback.KeyMaterial != "fixture-spade" {
+		t.Fatalf("mixed model = %+v", playback)
+	}
+	got := map[string]bool{}
+	for _, s := range playback.Streams {
+		got[s.Definition] = s.Protected
+	}
+	if got["360p"] || !got["720p"] {
+		t.Fatalf("per-stream protection = %v", got)
+	}
+}
+
 func TestParsePlaybackRejectsBusinessCodeAndEmptyList(t *testing.T) {
 	if _, err := ParsePlayback([]byte(`{"code":10001,"message":"denied","data":{}}`), "7100000000000201"); err == nil || !strings.Contains(err.Error(), "10001") {
 		t.Fatalf("business code err = %v", err)

@@ -962,7 +962,8 @@ class Playback {
   final int durationSeconds;
   /// ExpiresAt 是流 URL 失效的时间，单位是 unix 秒。
   final int expiresAt;
-  /// Protected 标记加密的分集；参见 Stream.Protected。
+  /// Protected marks a model with at least one encrypted representation.
+  /// Whether to decrypt is decided by the selected Stream.Protected.
   final bool protected;
   final List<VideoStream> streams;
   /// AudioURL 是分段（DASH）作品（如长片电影）的独立音轨。

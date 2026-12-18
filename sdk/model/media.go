@@ -17,7 +17,8 @@ type Playback struct {
 	DurationSeconds int    `json:"duration_seconds,omitempty"`
 	// ExpiresAt 是流 URL 失效的时间，单位是 unix 秒。
 	ExpiresAt int64 `json:"expires_at,omitempty"`
-	// Protected 标记加密的分集；参见 Stream.Protected。
+	// Protected marks a model with at least one encrypted representation.
+	// Whether to decrypt is decided by the selected Stream.Protected.
 	Protected bool     `json:"protected"`
 	Streams   []Stream `json:"streams"`
 	// AudioURL 是分段（DASH）作品（如长片电影）的独立音轨。

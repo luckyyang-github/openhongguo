@@ -348,7 +348,7 @@ Playback 是一个已解析的匿名媒体模型。它描述服务端提供的�
 | `media_type` | `mediaType` | string | MediaType 是服务端的媒体类型，例如 "video"。 |
 | `duration_seconds` | `durationSeconds` | int |  |
 | `expires_at` | `expiresAt` | int64 | ExpiresAt 是流 URL 失效的时间，单位是 unix 秒。 |
-| `protected` | `protected` | bool | Protected 标记加密的分集；参见 Stream.Protected。 |
+| `protected` | `protected` | bool | Protected marks a model with at least one encrypted representation. Whether to decrypt is decided by the selected Stream.Protected. |
 | `streams` | `streams` | [Stream](#stream) 列表 |  |
 | `audio_url` | `audioUrl` | string | AudioURL 是分段（DASH）作品（如长片电影）的独立音轨。单文件的表示形式留空。 |
 
