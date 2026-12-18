@@ -59,7 +59,7 @@ func TestDownloadRetryForRecoversAfterWholeBatchIsEmpty(t *testing.T) {
 	targets := outageTargets(t.TempDir(), svc.episodes)
 	deps := Dependencies{Service: svc, Media: &outageMedia{}, Stdout: io.Discard, Stderr: io.Discard}
 	const delay = 3 * time.Millisecond
-	if err := downloadEpisodes(context.Background(), deps, targets, 1, "", time.Second, delay); err != nil {
+	if err := downloadEpisodes(context.Background(), deps, nil, targets, 1, "", time.Second, delay); err != nil {
 		t.Fatal(err)
 	}
 	a, b, c := svc.episodes[0].ID, svc.episodes[1].ID, svc.episodes[2].ID
@@ -143,7 +143,7 @@ func TestDownloadRetryForCancellationInterruptsBackoff(t *testing.T) {
 	targets := outageTargets(t.TempDir(), svc.episodes)
 	deps := Dependencies{Service: svc, Media: &outageMedia{}, Stdout: io.Discard, Stderr: io.Discard}
 	done := make(chan error, 1)
-	go func() { done <- downloadEpisodes(ctx, deps, targets, 1, "", time.Hour, time.Minute) }()
+	go func() { done <- downloadEpisodes(ctx, deps, nil, targets, 1, "", time.Hour, time.Minute) }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) || len(svc.attempts) != 3 {

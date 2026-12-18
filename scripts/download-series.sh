@@ -13,7 +13,9 @@
 # selected episodes are merged.
 #
 # Each round is a plain `ohg download`, which skips episodes already on disk,
-# so a round only fetches what earlier rounds missed. When a merge stops on
+# so a round only fetches what earlier rounds missed. It checks each of those
+# files first and downloads again one that is empty, truncated or shorter
+# than the catalog says. When a merge stops on
 # mismatched video formats ("cannot stream-copy ..."), the script first runs
 # scripts/normalize-episodes.sh on <dir>/<merged-name>, which makes HEVC
 # episodes that differ by a few pixels or in their parameter sets mergeable
@@ -33,10 +35,13 @@
 # (ohg --delete-episodes); a merge over 150 episodes becomes several files,
 # such as <merged-name>_第001-150集.mp4.
 #
+# When playback stops answering the anonymous device ("anonymous response
+# was empty", after about 150 episodes), ohg download registers a new one and
+# carries on, up to --device-resets N times per round (default 20). It stops
+# replacing devices once a new one answers empty before resolving anything:
+# playback itself is then down, and the rounds wait it out.
 # --new-device discards the anonymous device once, before the first round
-# (ohg device reset), so the run registers a new one. Use it when every
-# episode fails with "anonymous response was empty": ohg download never
-# replaces the device on its own, so retry rounds cannot fix a refused one.
+# (ohg device reset), so the run registers a new one; it is rarely needed.
 #
 # Environment:
 #   OHG             ohg binary (default: bin/ohg in this repo, else ohg on PATH)
@@ -120,7 +125,7 @@ if [ $pick -eq 1 ]; then
             case $arg in
             --pick|--pick=*) continue ;;
             --) after_dashdash=1; args+=("$arg"); continue ;;
-            --episodes|--dir|--jobs|--quality|--merge|--merge-name|--retry-for) args+=("$arg"); skip=1; continue ;;
+            --episodes|--dir|--jobs|--quality|--merge|--merge-name|--retry-for|--device-resets) args+=("$arg"); skip=1; continue ;;
             --*) args+=("$arg"); continue ;;
             esac
         fi
@@ -335,7 +340,12 @@ while :; do
         echo "download failed on a local file, codec, or catalog entry that retrying cannot fix (see the error above); fix it, then re-run" >&2
         exit "$rc"
     fi
-    if ! grep -q 'episodes failed; missing episodes:' "$errlog" && grep -Eq "$merge_error" "$errlog"; then
+    # Per-episode lines ("ohg: episode N: ...") are download notes, such as a
+    # re-downloaded file's failed check, never the merge step's error. The
+    # last grep reads to the end without -q: under pipefail, a first grep
+    # cut off by SIGPIPE would fail the test.
+    if ! grep -q 'episodes failed; missing episodes:' "$errlog" &&
+        grep -v '^ohg: episode [0-9]*: ' "$errlog" | grep -E "$merge_error" >/dev/null; then
         echo "merge step failed on files already on disk (see the error above); fix them, then re-run" >&2
         exit "$rc"
     fi

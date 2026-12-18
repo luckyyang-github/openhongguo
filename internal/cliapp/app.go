@@ -287,6 +287,7 @@ const helpText = `ohg — anonymous short-drama catalog and playback
                           [--jobs N] [--quality Q]
                           [--merge FILE.mp4 | --merge-name NAME | --no-merge]
                           [--delete-episodes] [--retry-for DURATION]
+                          [--device-resets N]
   ohg danmaku <series-id|title> [--pick] [--episode N] [--json]
   ohg history [--json]
   ohg history clear
@@ -297,8 +298,7 @@ Every command is anonymous. There is no login.
 
 --new-device, given to any command but device, first discards the
 anonymous device (like ohg device reset); the command then registers a new
-one. Use it when playback keeps answering "anonymous response was empty":
-download never replaces the device on its own.
+one. download rarely needs it, as it replaces the device on its own.
 
 play, download and danmaku take a series ID or a title. A title is searched
 and the best match is used; --pick lists the matches to choose from.
@@ -321,7 +321,9 @@ watched to the end; continue resumes the most recent series.
 
 download saves every listed episode (default: all) as 第NNN集.mp4 under
 --dir (default: the series title), --jobs at a time (default 3). Episodes
-already saved are skipped, so an interrupted download can be run again.
+already saved are checked and skipped, so an interrupted download can be run
+again; an episode file that is empty, truncated or shorter than the catalog
+says is deleted and downloaded again.
 A full-series download (no --episodes), by detail URL, ID or title, also
 creates <dir>/全集.mp4 and needs every episode in the catalog to be playable.
 The merge copies the video and re-encodes the audio once, so joins are gapless.
@@ -333,6 +335,12 @@ more than 150 episodes is split into files such as 全集_第001-150集.mp4.
 A merged file already on disk counts as done: its episodes are not fetched
 again. --delete-episodes checks each new merged file against its episodes,
 then deletes them.
+When playback stops answering the anonymous device ("anonymous response was
+empty"), which it does after about 150 episodes, download registers a new
+device and retries, up to --device-resets times (default 20; 0 never
+replaces it). A new device answering empty before it resolves any episode
+means playback itself is down: the device is kept and the download waits
+(see --retry-for) or fails.
 Use --retry-for 45m to wait for empty playback responses to recover.
 
 danmaku prints the 弹幕 of one episode (default: the first) as play time and

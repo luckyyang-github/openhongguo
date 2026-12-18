@@ -27,6 +27,7 @@ type flags struct {
 	noMerge   bool
 	deleteEps bool
 	retryFor  time.Duration
+	resets    int // --device-resets: devices a download may register
 	dir       string
 	jobs      int
 	all       bool
@@ -53,7 +54,7 @@ type flags struct {
 }
 
 func parseFlags(args []string) (flags, error) {
-	f := flags{pageSize: 20, episode: 1, jobs: 3}
+	f := flags{pageSize: 20, episode: 1, jobs: 3, resets: defaultDeviceResets}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
@@ -213,6 +214,19 @@ func parseFlags(args []string) (flags, error) {
 				return flags{}, usage("jobs must be between 1 and 16")
 			}
 			f.jobs = n
+		case "device-resets":
+			if !has {
+				if i+1 >= len(args) {
+					return flags{}, usage("--device-resets needs a value")
+				}
+				i++
+				val = args[i]
+			}
+			n, err := strconv.Atoi(val)
+			if err != nil || n < 0 {
+				return flags{}, usage("--device-resets needs a non-negative number")
+			}
+			f.resets = n
 		case "resume":
 			if has {
 				return flags{}, usage("--resume takes no value")

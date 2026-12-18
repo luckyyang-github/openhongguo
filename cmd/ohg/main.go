@@ -48,8 +48,10 @@ func run() int {
 		RetryAttempts: 3,
 	}
 	if cliapp.Command(os.Args[1:]) == "download" {
-		// A batch can span a playback outage. Keep its profile stable across
-		// episodes so that workers do not replace a shared profile on empty responses.
+		// A batch can span a playback outage, where the SDK's per-call reset
+		// would register devices for every episode. download replaces the
+		// device itself, only while a new device gets episodes resolved
+		// (cliapp.deviceRotation, capped by --device-resets).
 		opts.DeviceResets = sdk.Int(0)
 	}
 	client, err := adapters.NewClient("", opts)

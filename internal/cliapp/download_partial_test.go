@@ -97,7 +97,7 @@ func TestDownloadConcurrentPublicationPreservesWinner(t *testing.T) {
 		deps := Dependencies{Service: svc, Media: m, Stdout: io.Discard, Stderr: io.Discard}
 		done := make(chan result, 1)
 		go func() {
-			_, skipped, err := downloadEpisode(ctx, deps, svc.episodes[0], path, "")
+			_, skipped, err := downloadEpisode(ctx, deps, nil, svc.episodes[0], path, "")
 			done <- result{skipped, err}
 		}()
 		select {

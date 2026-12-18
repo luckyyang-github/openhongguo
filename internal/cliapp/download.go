@@ -45,6 +45,9 @@ func cmdDownload(ctx context.Context, args []string, d Dependencies) error {
 	if len(f.rest) != 1 {
 		return usage("download needs one series ID, title or Hongguo detail URL")
 	}
+	// Checked before the first request, which registers a device when none
+	// is on disk.
+	rotation := newDeviceRotation(ctx, d, f.resets)
 	arg := strings.TrimSpace(f.rest[0])
 	fromURL := strings.Contains(arg, "://")
 	if fromURL {
@@ -165,7 +168,7 @@ func cmdDownload(ctx context.Context, args []string, d Dependencies) error {
 	if err := cleanDownloadParts(episodeDir); err != nil {
 		return err
 	}
-	if err := downloadEpisodes(ctx, d, downloads, f.jobs, f.quality, f.retryFor, time.Minute); err != nil {
+	if err := downloadEpisodes(ctx, d, rotation, downloads, f.jobs, f.quality, f.retryFor, time.Minute); err != nil {
 		return err
 	}
 	for i, part := range parts {
@@ -269,7 +272,7 @@ func catalogEpisodeError(episode model.Episode) error {
 	return nil
 }
 
-func downloadEpisodeBatch(ctx context.Context, d Dependencies, targets []episodeTarget, workers int, quality string) map[int]error {
+func downloadEpisodeBatch(ctx context.Context, d Dependencies, rotation *deviceRotation, targets []episodeTarget, workers int, quality string) map[int]error {
 	var mu sync.Mutex
 	remaining := targets
 	var waiting, retries []episodeTarget
@@ -299,7 +302,7 @@ func downloadEpisodeBatch(ctx context.Context, d Dependencies, targets []episode
 			worker.Stderr = &log
 			for target, ok := next(); ok; target, ok = next() {
 				number := target.episode.Number
-				written, skipped, err := downloadEpisode(ctx, worker, target.episode, target.path, quality)
+				written, skipped, err := downloadEpisode(ctx, worker, rotation, target.episode, target.path, quality)
 				mu.Lock()
 				fmt.Fprint(d.Stderr, log.String())
 				log.Reset()
@@ -347,8 +350,8 @@ func onlyEmptyPlayback(failures map[int]error) bool {
 	return len(failures) > 0
 }
 
-func downloadEpisodes(ctx context.Context, d Dependencies, targets []episodeTarget, workers int, quality string, retryFor, initialDelay time.Duration) error {
-	failures := downloadEpisodeBatch(ctx, d, targets, workers, quality)
+func downloadEpisodes(ctx context.Context, d Dependencies, rotation *deviceRotation, targets []episodeTarget, workers int, quality string, retryFor, initialDelay time.Duration) error {
+	failures := downloadEpisodeBatch(ctx, d, rotation, targets, workers, quality)
 	if retryFor > 0 && onlyEmptyPlayback(failures) {
 		recovery, cancel := context.WithTimeout(ctx, retryFor)
 		defer cancel()
@@ -372,7 +375,7 @@ func downloadEpisodes(ctx context.Context, d Dependencies, targets []episodeTarg
 			if recovery.Err() != nil {
 				break
 			}
-			written, skipped, err := downloadEpisode(recovery, d, probe.episode, probe.path, quality)
+			written, skipped, err := downloadEpisode(recovery, d, rotation, probe.episode, probe.path, quality)
 			if err != nil && recovery.Err() != nil {
 				break
 			}
@@ -389,7 +392,7 @@ func downloadEpisodes(ctx context.Context, d Dependencies, targets []episodeTarg
 					pending = append(pending, target)
 				}
 			}
-			failures = downloadEpisodeBatch(ctx, d, pending, workers, quality)
+			failures = downloadEpisodeBatch(ctx, d, rotation, pending, workers, quality)
 			delay = initialDelay
 		}
 		if recovery.Err() == context.DeadlineExceeded && ctx.Err() == nil {
@@ -469,16 +472,59 @@ type episodeChecker interface {
 	CheckEpisode(ctx context.Context, path string, expected time.Duration) error
 }
 
+// existingChecker verifies an episode file already on disk (see
+// media.Launcher.CheckExistingEpisode).
+type existingChecker interface {
+	CheckExistingEpisode(ctx context.Context, path string, expected time.Duration) error
+}
+
+// reusableEpisode reports whether path already holds the whole episode. A
+// file that fails the check (empty, truncated, or shorter than the catalog)
+// is removed so the episode is fetched again: new downloads are checked
+// before they are published, but a file may also come from an older ohg,
+// another program or a damaged disk, and no merge could use it.
+func reusableEpisode(ctx context.Context, d Dependencies, episode model.Episode, path string) (bool, error) {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("invalid existing episode file %s", path)
+	}
+	var bad error
+	if info.Size() == 0 {
+		bad = errors.New("empty file")
+	} else if checker, ok := d.Media.(existingChecker); ok {
+		bad = checker.CheckExistingEpisode(ctx, path, episode.Duration)
+	}
+	if bad == nil {
+		return true, nil
+	}
+	// A cancelled check says nothing about the file.
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	fmt.Fprintf(d.Stderr, "ohg: episode %d: existing file %s is incomplete (%v); downloading it again\n", episode.Number, path, bad)
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	return false, nil
+}
+
 // downloadEpisode saves one episode to path through a .part file, so path
-// only ever holds a complete episode. An existing path is skipped.
-func downloadEpisode(ctx context.Context, d Dependencies, episode model.Episode, path, quality string) (written int64, skipped bool, err error) {
-	if exists, err := existingEpisode(path); exists || err != nil {
+// only ever holds a complete episode. An existing path that passes
+// reusableEpisode is skipped.
+func downloadEpisode(ctx context.Context, d Dependencies, rotation *deviceRotation, episode model.Episode, path, quality string) (written int64, skipped bool, err error) {
+	if exists, err := reusableEpisode(ctx, d, episode, path); exists || err != nil {
 		return 0, exists, err
 	}
 	if err := catalogEpisodeError(episode); err != nil {
 		return 0, false, err
 	}
-	pb, err := d.Service.ResolvePlayback(ctx, episode.ID, sdk.PlaybackOptions{})
+	pb, err := rotation.resolvePlayback(ctx, d, episode)
 	if err != nil && !(errors.Is(err, sdk.ErrDRMProtected) && pb != nil) {
 		return 0, false, err
 	}
