@@ -20,6 +20,17 @@
 # and Safari refuse it, which is why the in-band form is only used when the
 # parameter sets cannot be made identical.
 #
+# A decoder that meets a deeper reorder or picture buffer mid-stream
+# (FFmpeg's, for one) mistimes the frames around the switch, so the in-band
+# form needs every SPS to declare the same picture buffering, reordering and
+# latency limits. When the masters' limits differ, the episodes below the
+# largest get those limits raised in their VPS and SPS with
+# scripts/hevc-limits.py (python3): a bitstream meets any limit above its
+# own, so every coded picture is kept and only the decoder's output delay
+# grows. Their in-band VPS/SPS/PPS, which must equal the decoder
+# configuration's, are dropped first, so hevc_mp4toannexb repeats the raised
+# ones before each IRAP picture.
+#
 # Each new file is checked before it replaces its episode: same packet count
 # per stream, same video start and duration, and every decoded frame equal
 # to the original's, cropped the same way. The original moves to
@@ -32,9 +43,10 @@
 # Exit status: 0 done or nothing to do, 1 error, 2 bad arguments, 3 the
 # episodes cannot be made mergeable this way (other codecs, pixel formats,
 # time bases or stream layouts, sizes more than MAX_CROP apart, or, when the
-# in-band form is needed, different picture buffering or reordering limits,
-# around which FFmpeg mistimes frames); nothing was changed then, and
-# scripts/reencode-episodes.sh is the fallback.
+# in-band form needs limits raised, different temporal sub-layer layouts, a
+# picture buffer beyond what an episode's level allows, in-band parameter
+# sets other than the decoder configuration's, or no python3); nothing was
+# changed then, and scripts/reencode-episodes.sh is the fallback.
 #
 # Environment:
 #   JOBS      episodes processed at once (default 4)
@@ -47,6 +59,7 @@ if [ $# -ne 1 ] || [ ! -d "$1" ]; then
 fi
 dir=${1%/}
 orig=$dir/originals
+limits_tool=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/hevc-limits.py
 jobs_max=${JOBS:-4}
 max_crop=${MAX_CROP:-16}
 case $jobs_max in '' | 0 | *[!0-9]*) echo "JOBS must be a positive whole number" >&2; exit 2 ;; esac
@@ -185,30 +198,111 @@ for name in "${sources[@]}"; do
     crop[$name]="crop_left=$left:crop_right=$right:crop_top=$top:crop_bottom=$bottom"
 done
 
+# Extradata hashes whose picture buffering limits get raised to $raise_to.
+declare -A raise_hash=()
+raise_to=
+
+# Writes $1 as $2 with its in-band VPS/SPS/PPS dropped and its VPS and SPS
+# limits raised to $raise_to; with a third argument, only the first video
+# frame. hevc-limits.py checks that no other parameter-set field changed.
+raised_copy() {
+    local strip=$2.strip.mp4 rc
+    local -a pick=(-map 0)
+    [ $# -lt 3 ] || pick=(-map 0:v:0 -frames:v 1)
+    ffmpeg -v error -nostdin -y -i "$1" "${pick[@]}" -map_metadata 0 -c copy \
+        -bsf:v "filter_units=remove_types=32|33|34" -tag:v hvc1 -f mp4 "$strip" &&
+        python3 -I "$limits_tool" raise "$strip" "$2" "$raise_to"
+    rc=$?
+    rm -f "$strip"
+    return $rc
+}
+
 # The extradata hash of each group of episodes (same extradata, same new
 # window) after the bitstream filters in $1 and tag $2, from its first
 # packet: episodes alike before end up alike after.
 declare -A expected=()
 sample_groups() {
-    local name hash key sample
+    local name hash key sample src
     declare -gA group_result=()
     sample=$(mktemp "$dir/.normalize-sample-XXXXXX.mp4") || return 1
     for name in "${sources[@]}"; do
         IFS='|' read -r _ _ _ _ _ _ _ hash _ <<<"${info[$name]}"
         key="$hash|${crop[$name]}"
         if [ -z "${group_result[$key]:-}" ]; then
-            if ! ffmpeg -v error -nostdin -y -i "$(source_of "$name")" -map 0:v:0 -c copy -frames:v 1 \
+            src=$(source_of "$name")
+            if [ -n "${raise_hash[$hash]:-}" ]; then
+                if ! raised_copy "$src" "$sample.raised.mp4" first-frame; then
+                    echo "raising the limits of $name failed" >&2
+                    rm -f "$sample" "$sample.raised.mp4"
+                    return 1
+                fi
+                src=$sample.raised.mp4
+            fi
+            if ! ffmpeg -v error -nostdin -y -i "$src" -map 0:v:0 -c copy -frames:v 1 \
                 -bsf:v "$1hevc_metadata=${crop[$name]}" -tag:v "$2" -f mp4 "$sample" ||
                 ! group_result[$key]=$(ffprobe -v error -show_data_hash sha256 -select_streams v:0 \
                     -show_entries stream=extradata_hash -of csv=p=0 "$sample"); then
                 echo "hevc_metadata failed on $name" >&2
-                rm -f "$sample"
+                rm -f "$sample" "$sample.raised.mp4"
                 return 1
             fi
+            rm -f "$sample.raised.mp4"
         fi
         expected[$name]=${group_result[$key]}
     done
     rm -f "$sample"
+}
+
+# Runs hevc-limits.py with its stdout in limits_out. Its exit 3 (the limits
+# cannot be matched this way) declines the directory with its reason.
+hevc_limits() {
+    local err rc msg
+    err=$(mktemp) || exit 1
+    limits_out=$(python3 -I "$limits_tool" "$@" 2>"$err")
+    rc=$?
+    msg=$(cat "$err")
+    rm -f "$err"
+    case $rc in
+    0) ;;
+    3) not_normalizable "$msg" ;;
+    *) echo "${msg:-hevc-limits.py $1 failed}" >&2; exit 1 ;;
+    esac
+}
+
+# Chooses the limits every group can be raised to, and which groups need
+# it, before any episode is touched: anything that rules raising out
+# declines the directory here.
+plan_raise() {
+    local name hash why="the masters' SPS differ in picture buffering or reordering limits"
+    local -a reps=()
+    local -A limits_of=()
+    command -v python3 >/dev/null || not_normalizable "$why, and raising them needs python3"
+    ffmpeg -hide_banner -bsfs 2>/dev/null | grep -qx filter_units ||
+        not_normalizable "$why, and raising them needs ffmpeg's filter_units bitstream filter"
+    for name in "${sources[@]}"; do
+        IFS='|' read -r _ _ _ _ _ _ _ hash _ <<<"${info[$name]}"
+        [ -z "${limits_of[$hash]:-}" ] || continue
+        hevc_limits limits "$(source_of "$name")"
+        limits_of[$hash]=$limits_out
+        reps+=("$(source_of "$name")")
+    done
+    hevc_limits target "${reps[@]}"
+    raise_to=$limits_out
+    for hash in "${!limits_of[@]}"; do
+        [ "${limits_of[$hash]}" = "$raise_to" ] || raise_hash[$hash]=1
+    done
+    # Dropping in-band parameter sets is safe only when they repeat the
+    # decoder configuration. Merged-only episodes are not rewritten.
+    local raised=0
+    for name in "${episodes[@]}"; do
+        IFS='|' read -r _ _ _ _ _ _ _ hash _ <<<"${info[$name]}"
+        [ -n "${raise_hash[$hash]:-}" ] || continue
+        hevc_limits inband "$(source_of "$name")"
+        raised=$((raised + 1))
+    done
+    local from
+    from=$(for hash in "${!raise_hash[@]}"; do echo "${limits_of[$hash]}"; done | sort -u | paste -sd'/' -)
+    echo "raising the picture buffering limits of $raised episode(s) from $from to $raise_to" >&2
 }
 # Cropping alone suffices when it leaves one decoder configuration.
 sample_groups "" hvc1 || exit 1
@@ -218,10 +312,11 @@ if [ "$configs" -eq 1 ]; then
 else
     # A decoder that meets a deeper reorder or picture buffer mid-stream
     # (FFmpeg's, for one) mistimes the frames around the switch, so the
-    # in-band form needs the same limits in every episode.
+    # in-band form needs the same limits in every episode: lower ones are
+    # raised (see the header).
     dpb_limits=$(for g in "${geometry[@]}"; do echo "${g#*,*,*,*,*,*,}"; done | sort -u | wc -l)
     if [ "$dpb_limits" -ne 1 ]; then
-        not_normalizable "the masters' SPS differ in picture buffering or reordering limits"
+        plan_raise
     fi
     # hevc_mp4toannexb goes first: placed after hevc_metadata it inserts no
     # parameter sets. hevc_metadata then crops the in-band SPS too.
@@ -264,14 +359,30 @@ frame_hashes() {
 
 # Runs as a background job; see reencode-episodes.sh for the signal handling.
 normalize_one() {
-    local name=$1 src tmp want got ff=
+    local name=$1 src tmp want got ff= hash input raised=
     src=$(source_of "$name")
     tmp=$dir/.$name.normalize.mp4
-    trap 'kill -TERM "$ff" 2>/dev/null; wait "$ff" 2>/dev/null; rm -f "$tmp"; exit 130' INT TERM
-    ffmpeg -v error -nostdin -y -i "$src" -map 0 -map_metadata 0 -c copy \
+    IFS='|' read -r _ _ _ _ _ _ _ hash _ <<<"${info[$name]}"
+    [ -z "${raise_hash[$hash]:-}" ] || raised=$dir/.$name.raise.mp4
+    trap 'kill -TERM "$ff" 2>/dev/null; wait "$ff" 2>/dev/null; rm -f "$tmp" ${raised:+"$raised" "$raised.strip.mp4"}; exit 130' INT TERM
+    # The rewrite starts from the raised copy; every check below still
+    # compares with the original.
+    input=$src
+    if [ -n "$raised" ]; then
+        if ! raised_copy "$src" "$raised"; then
+            rm -f "$raised"
+            echo "$name: raising its picture buffering limits failed" >&2
+            return 1
+        fi
+        input=$raised
+    fi
+    ffmpeg -v error -nostdin -y -i "$input" -map 0 -map_metadata 0 -c copy \
         -bsf:v "${bsf_head}hevc_metadata=${crop[$name]}" -tag:v "$tag" -f mp4 "$tmp" &
     ff=$!
-    if ! wait "$ff"; then
+    wait "$ff"
+    local rc=$?
+    [ -z "$raised" ] || rm -f "$raised"
+    if [ $rc -ne 0 ]; then
         rm -f "$tmp"
         echo "$name: ffmpeg failed" >&2
         return 1
@@ -319,7 +430,7 @@ on_signal() {
         kill -TERM "$pid" 2>/dev/null
     done
     wait
-    rm -f "$dir"/.第*集.mp4.normalize.mp4
+    rm -f "$dir"/.第*集.mp4.normalize.mp4 "$dir"/.第*集.mp4.raise.mp4 "$dir"/.第*集.mp4.raise.mp4.strip.mp4
     echo "interrupted; re-run to resume" >&2
     exit 130
 }

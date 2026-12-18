@@ -47,6 +47,39 @@ func (f normalizeFixture) clip(path, size, rate, color string, x265Params ...str
 	}
 }
 
+// inBandClip writes a 2-second hev1 episode whose VPS/SPS/PPS also come
+// before every keyframe, as some masters ship them. FFmpeg's MP4 muxer
+// keeps in-band parameter sets only under hev1.
+func (f normalizeFixture) inBandClip(path, size, color string, x265Params ...string) {
+	f.t.Helper()
+	raw := path + ".hevc"
+	defer os.Remove(raw)
+	params := strings.Join(append([]string{"info=0:log-level=error:repeat-headers=1"}, x265Params...), ":")
+	for _, args := range [][]string{
+		{"-f", "lavfi", "-i", "color=c=" + color + ":s=" + size + ":r=10:d=2", "-c:v", "libx265", "-g", "10",
+			"-x265-params", params, "-f", "hevc", raw},
+		{"-r", "10", "-i", raw, "-f", "lavfi", "-i", "sine=d=2", "-map", "0:v", "-map", "1:a",
+			"-c:v", "copy", "-tag:v", "hev1", "-c:a", "aac", path},
+	} {
+		if out, err := exec.Command("ffmpeg", append([]string{"-v", "error", "-nostdin", "-y"}, args...)...).CombinedOutput(); err != nil {
+			f.t.Skipf("no libx265 encoder: %s", out)
+		}
+	}
+}
+
+// limits runs scripts/hevc-limits.py, skipping the test without python3.
+func (f normalizeFixture) limits(args ...string) string {
+	f.t.Helper()
+	if _, err := exec.LookPath("python3"); err != nil {
+		f.t.Skip("python3 is not installed")
+	}
+	out, err := exec.Command("python3", append([]string{"-I", filepath.Join(filepath.Dir(f.script), "hevc-limits.py")}, args...)...).Output()
+	if err != nil {
+		f.t.Fatalf("hevc-limits.py %v: %v", args, err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
 func (f normalizeFixture) run(dir string) (int, string) {
 	f.t.Helper()
 	cmd := exec.Command("bash", f.script, dir)
@@ -156,6 +189,62 @@ func TestNormalizeEpisodesInBand(t *testing.T) {
 	}
 }
 
+// Masters whose SPSs declare different reordering depths still merge in the
+// in-band form: the shallower episode gets the deeper limits written into its
+// VPS and SPS, which keeps every picture, so FFmpeg decodes each episode and
+// every join exactly. Its own in-band parameter sets, which would override
+// the raised ones, are dropped first and the raised ones repeated instead.
+func TestNormalizeEpisodesRaisesLimits(t *testing.T) {
+	f := newNormalizeFixture(t)
+	dir := t.TempDir()
+	ep1, ep2 := filepath.Join(dir, "第001集.mp4"), filepath.Join(dir, "第002集.mp4")
+	f.clip(ep1, "64x64", "10", "red")
+	f.inBandClip(ep2, "66x64", "blue", "bframes=0") // no reordering, a smaller buffer
+	deep, shallow := f.limits("limits", ep1), f.limits("limits", ep2)
+	if deep == shallow || f.limits("inband", ep2) != "same" {
+		t.Fatalf("fixture: limits %q and %q, want them to differ with in-band parameter sets", deep, shallow)
+	}
+	orig1, orig2 := readFile(t, ep1), readFile(t, ep2)
+	want1, want2 := f.frames(ep1), f.frames(ep2, "-vf", "crop=64:64:0:0")
+
+	code, stderr := f.run(dir)
+	if code != 0 || !strings.Contains(stderr, "raising the picture buffering limits of 1 episode(s) from "+shallow+" to "+deep) ||
+		!strings.Contains(stderr, "target 64x64, hev1") {
+		t.Fatalf("exit %d:\n%s", code, stderr)
+	}
+	for path, want := range map[string]string{ep1: want1, ep2: want2} {
+		if got := f.video(path); got != "64,64,hev1" {
+			t.Fatalf("%s video = %s, want 64,64,hev1", path, got)
+		}
+		if got := f.frames(path); got != want {
+			t.Fatalf("%s decodes to other frames", path)
+		}
+		if got := f.limits("limits", path); got != deep {
+			t.Fatalf("%s declares %q, want %q", path, got, deep)
+		}
+	}
+	if !bytes.Equal(readFile(t, filepath.Join(dir, "originals", "第001集.mp4")), orig1) ||
+		!bytes.Equal(readFile(t, filepath.Join(dir, "originals", "第002集.mp4")), orig2) {
+		t.Fatal("originals/ does not hold the original files")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("directory holds %v, %v; want the two episodes and originals/", entries, err)
+	}
+	if code, stderr := f.run(dir); code != 0 || !strings.Contains(stderr, "0 of 2 episodes to rewrite") {
+		t.Fatalf("second run: exit %d:\n%s", code, stderr)
+	}
+
+	out := filepath.Join(t.TempDir(), "merged.mp4")
+	episodes := []media.EpisodeFile{{Name: "第001集.mp4"}, {Name: "第002集.mp4"}, {Name: "第001集.mp4"}}
+	if err := media.ConcatVerified(context.Background(), dir, episodes, out); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := f.frames(out), want1+" "+want2+" "+want1; got != want {
+		t.Fatal("merged file decodes to other frames than the episodes")
+	}
+}
+
 // Episodes coded at one width differ only in their conformance windows, so
 // cropping alone makes their configurations identical and they stay hvc1.
 // An episode that already matches is left alone; a re-encode next to its
@@ -198,7 +287,8 @@ func TestNormalizeEpisodesCropOnly(t *testing.T) {
 
 // Episodes that need re-encoding get exit 3 before anything is touched:
 // different time bases, or, when only the in-band form would merge them,
-// different reordering depths, around which FFmpeg mistimes frames.
+// limits that cannot be raised to match, such as a different number of
+// temporal sub-layers.
 func TestNormalizeEpisodesDeclines(t *testing.T) {
 	f := newNormalizeFixture(t)
 	for _, tc := range []struct {
@@ -206,9 +296,12 @@ func TestNormalizeEpisodesDeclines(t *testing.T) {
 		params2                 []string
 	}{
 		{name: "time base", size2: "64x64", rate2: "12", why: "differ"},
-		{name: "reorder depth", size2: "66x64", rate2: "10", params2: []string{"bframes=0"}, why: "reordering limits"},
+		{name: "temporal sub-layers", size2: "66x64", rate2: "10", params2: []string{"temporal-layers=1"}, why: "temporal sub-layers"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if _, err := exec.LookPath("python3"); err != nil && tc.params2 != nil {
+				t.Skip("python3 is not installed")
+			}
 			dir := t.TempDir()
 			ep1, ep2 := filepath.Join(dir, "第001集.mp4"), filepath.Join(dir, "第002集.mp4")
 			f.clip(ep1, "64x64", "10", "red")
