@@ -230,6 +230,32 @@ func TestConcatRejectsTruncatedEpisode(t *testing.T) {
 	}
 }
 
+// The audio edit list must cover every sample fed to the encoder. Counted
+// in the default 1 ms movie timescale, its length rounds down, and when the
+// last sample sits just past an AAC frame boundary the demuxer drops that
+// whole frame, so the merge decodes short of the video and fails its check
+// (2026-12-18, a 150-episode merge came back 21 samples short). 659 frames
+// at 30 fps are 968730 samples at 44.1 kHz, 26 past a frame boundary, which
+// the 1 ms edit list cut back to 968704.
+func TestConcatVerifiedKeepsLastAudioSamples(t *testing.T) {
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not installed", tool)
+		}
+	}
+	dir := t.TempDir()
+	if b, err := exec.Command("ffmpeg", "-v", "error", "-nostdin",
+		"-f", "lavfi", "-i", "color=c=red:s=32x32:r=30", "-f", "lavfi", "-i", "sine=d=23:sample_rate=44100",
+		"-map", "0:v", "-map", "1:a", "-frames:v", "659", "-c:v", "mpeg4", "-c:a", "aac",
+		filepath.Join(dir, "1.mp4")).CombinedOutput(); err != nil {
+		t.Fatalf("create episode: %v: %s", err, b)
+	}
+	out := filepath.Join(t.TempDir(), "out.mp4")
+	if err := ConcatVerified(context.Background(), dir, []EpisodeFile{{Name: "1.mp4"}}, out); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // verifyFile checks a published merge the way ConcatVerified checks its
 // temporary file.
 func verifyFile(dir string, episodes []EpisodeFile, output string) error {

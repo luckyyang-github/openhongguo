@@ -140,7 +140,13 @@ func concat(ctx context.Context, dir string, episodes []EpisodeFile, output stri
 		args = append(args, "-tag:v", "hev1")
 	}
 	if format != nil {
-		args = append(args, "-map", "1:a:0", "-c:a", "aac", "-b:a", audioBitrate)
+		// The audio edit list ends the track at its last fed sample. In the
+		// default 1 ms movie timescale that length rounds down, and when the
+		// last sample sits just past an AAC frame boundary the demuxer drops
+		// the whole frame, so the merge decodes short of the video. Counted
+		// in samples, the edit list is exact.
+		args = append(args, "-map", "1:a:0", "-c:a", "aac", "-b:a", audioBitrate,
+			"-movie_timescale", strconv.FormatInt(format.rate, 10))
 	}
 	args = append(args, "-abort_on", "empty_output", "-f", "mp4", tmp.Name())
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
