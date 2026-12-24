@@ -227,7 +227,11 @@ encode_one() {
     tmp=$dir/.$name.reencode.mp4
     trap 'kill -TERM "$ff" 2>/dev/null; wait "$ff" 2>/dev/null; rm -f "$tmp"; exit 130' INT TERM
     # Passthrough keeps every source frame and timestamp; the default for MP4
-    # would duplicate or drop frames to force a constant rate.
+    # would duplicate or drop frames to force a constant rate. The edit list
+    # counts in the movie timescale, by default milliseconds: when a frame is
+    # not a whole number of target ticks (25 fps at 1/15360), it can come out
+    # 1 ms short and fail the duration check below. The track's own timescale
+    # keeps it exact.
     ffmpeg -v error -nostdin -y -i "$src" \
         -map 0:v:0 -map '0:a?' -map '0:s?' -map_metadata 0 -c copy \
         -vf "$(tag_filter "$name")scale=$width:$height:force_original_aspect_ratio=increase:force_divisible_by=2,crop=$width:$height,setsar=1,format=yuv420p" \
@@ -235,7 +239,7 @@ encode_one() {
         -c:v hevc_nvenc -preset p7 -tune hq -rc vbr -cq "$cq" -b:v 0 -multipass fullres \
         -rc-lookahead 32 -spatial-aq 1 -temporal-aq 1 -bf 3 -b_ref_mode middle \
         "${color_args[@]}" -bsf:v "hevc_metadata=tick_rate=$frame_rate" \
-        -tag:v hvc1 -video_track_timescale "$timescale" \
+        -tag:v hvc1 -video_track_timescale "$timescale" -movie_timescale "$timescale" \
         -f mp4 "$tmp" &
     ff=$!
     if ! wait "$ff"; then

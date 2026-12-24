@@ -566,7 +566,10 @@ printf '%%s' $((count + 1)) > %[1]s
 	}
 }
 
-func TestDownloadSeriesAutoReencodesEndToEndGPU(t *testing.T) {
+// requireNVENC skips a test that runs reencode-episodes.sh for real where its
+// tools or a usable NVENC device are missing.
+func requireNVENC(t *testing.T) {
+	t.Helper()
 	for _, tool := range []string{"bash", "ffmpeg", "ffprobe"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("%s is not installed", tool)
@@ -576,6 +579,59 @@ func TestDownloadSeriesAutoReencodesEndToEndGPU(t *testing.T) {
 	if out, err := probe.CombinedOutput(); err != nil {
 		t.Skipf("hevc_nvenc is not usable: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
+}
+
+// A 25 fps frame is 614.4 ticks of a 30 fps master's 1/15360 time base. With
+// the edit list in milliseconds, episodes of some lengths came out 1 ms short
+// and failed the script's duration check on every run.
+func TestReencodeEpisodesKeepsDurationAcrossTimeBasesGPU(t *testing.T) {
+	requireNVENC(t)
+	scriptPath, err := filepath.Abs("../../scripts/reencode-episodes.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	genClip := func(name string, rate, frames int) {
+		t.Helper()
+		cmd := exec.Command("ffmpeg", "-v", "error", "-nostdin", "-y",
+			"-f", "lavfi", "-i", fmt.Sprintf("testsrc2=s=256x256:r=%d", rate),
+			"-frames:v", strconv.Itoa(frames), "-c:v", "hevc_nvenc", "-tag:v", "hvc1", filepath.Join(dir, name))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("generate clip %s: %v\n%s", name, err, out)
+		}
+	}
+	// The first episode sets the 1/15360 target. The others cover every
+	// remainder of a frame count against the 5 frames that make whole ticks.
+	genClip("第001集.mp4", 30, 30)
+	want := map[string]float64{"第001集.mp4": 1}
+	for i := range 5 {
+		name := fmt.Sprintf("第%03d集.mp4", i+2)
+		genClip(name, 25, 50+i)
+		want[name] = float64(50+i) / 25
+	}
+
+	cmd := exec.Command("bash", scriptPath, dir)
+	cmd.Env = envWithOverrides(map[string]string{"JOBS": "2"})
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("reencode-episodes.sh failed: %v\n%s", err, out)
+	}
+	for name, seconds := range want {
+		out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0",
+			"-show_entries", "stream=time_base,duration", "-of", "csv=p=0", filepath.Join(dir, name)).Output()
+		if err != nil {
+			t.Fatalf("ffprobe %s: %v", name, err)
+		}
+		timeBase, raw, _ := strings.Cut(strings.TrimSpace(string(out)), ",")
+		got, err := strconv.ParseFloat(raw, 64)
+		// One tick of rounding, not a millisecond.
+		if err != nil || timeBase != "1/15360" || got < seconds-1.0/15360 || got > seconds+1.0/15360 {
+			t.Errorf("%s: time base and duration %q, want 1/15360 and %gs within a tick", name, strings.TrimSpace(string(out)), seconds)
+		}
+	}
+}
+
+func TestDownloadSeriesAutoReencodesEndToEndGPU(t *testing.T) {
+	requireNVENC(t)
 
 	scriptPath, err := filepath.Abs("../../scripts/download-series.sh")
 	if err != nil {
