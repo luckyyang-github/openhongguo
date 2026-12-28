@@ -28,7 +28,8 @@
 # complete and has the same frame and packet counts and video duration. An
 # episode whose original is already there is skipped, so an interrupted run
 # resumes; one left only in originals/ was merged and deleted since, and is
-# skipped too. Delete originals/ once the merged file looks right.
+# skipped too. Delete originals/ once the merged file looks right;
+# download-series.sh does so itself after its merge.
 #
 # Environment:
 #   CQ    NVENC constant quality; lower is better and larger (default 24)

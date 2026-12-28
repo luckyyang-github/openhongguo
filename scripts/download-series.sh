@@ -18,14 +18,14 @@
 # than the catalog says. When a merge stops on
 # mismatched video formats ("cannot stream-copy ..."), the script first runs
 # scripts/normalize-episodes.sh on <dir>/<merged-name>, which makes HEVC
-# episodes that differ by a few pixels or in their parameter sets mergeable
-# without re-encoding (no quality loss; original files kept in
-# <dir>/<merged-name>/originals/). Only when that reports the episodes need
-# re-encoding does it run scripts/reencode-episodes.sh (keeping original files
-# there too). Either way it immediately runs another `ohg download` round to
-# merge. The loop stops when ohg exits 0 (all episodes saved and
-# merged), on exit 2 (bad arguments), when every merged file already exists,
-# or on other merge errors (such as an episode shorter than the catalog says,
+# episodes that differ by a few pixels, in frame rate or in their parameter
+# sets mergeable without re-encoding (no quality loss; original files kept in
+# <dir>/<merged-name>/originals/ until the merge). Only when that reports the
+# episodes need re-encoding does it run scripts/reencode-episodes.sh (keeping
+# original files there too). Either way it immediately runs another
+# `ohg download` round to merge. The loop stops when ohg exits 0 (all episodes
+# saved and merged), on exit 2 (bad arguments), when every merged file already
+# exists, or on other merge errors (such as an episode shorter than the catalog says,
 # a failed verification, a failed normalize or re-encode, or formats that
 # still cannot stream-copy after either): those come from files already on
 # disk, so retrying cannot fix them. With --pick the series is chosen once up
@@ -33,7 +33,9 @@
 #
 # Each merged file is checked against its episodes, which are then deleted
 # (ohg --delete-episodes); a merge over 150 episodes becomes several files,
-# such as <merged-name>_第001-150集.mp4.
+# such as <merged-name>_第001-150集.mp4. Once all of them are done, the merged
+# episodes' files in originals/ are deleted too. After a re-encode, which is
+# lossy, those are the better copy: KEEP_ORIGINALS=1 keeps them.
 #
 # When playback stops answering the anonymous device ("anonymous response
 # was empty", after about 150 episodes), ohg download registers a new one and
@@ -53,7 +55,8 @@
 #   MAX_DELAY       cap for RETRY_DELAY growth (default 900)
 #   RETRY_FOR       ohg --retry-for within a round, unless given in the flags (default 10m)
 #   KEEP_PROXY=1    keep the proxy variables instead of going direct
-#   KEEP_EPISODES=1 keep the episode files after merging
+#   KEEP_EPISODES=1 keep the episode files, and any originals/, after merging
+#   KEEP_ORIGINALS=1 keep only originals/ after merging
 set -uo pipefail
 
 if [ $# -lt 2 ]; then
@@ -213,6 +216,47 @@ run_locked() {
     child=
     return $rc
 }
+# Deletes the originals of the episodes this selection merged, after a round
+# that finished every merge: those ohg reports deleted, which follows only a
+# verified merge, and those in the parts it found on disk, merged by an
+# interrupted earlier run. An original whose episode, or the temp file of an
+# unfinished swap, is still beside it stays, as does anything else in
+# originals/, such as those kept from another selection, and the directory
+# then.
+delete_merged_originals() {
+    local key path state name n last dir= orig
+    local -a covered=() merged=()
+    while IFS=$'\t' read -r key path state; do
+        name=${path##*/}
+        if [ "$state" = deleted ] && [[ $name =~ ^第([0-9]+)集\.mp4$ ]]; then
+            covered[10#${BASH_REMATCH[1]}]=1
+            dir=${path%/*}
+        elif [ "$key $state" = "merged exists" ] && [[ $name =~ _第([0-9]+)(-([0-9]+))?集\.mp4$ ]]; then
+            n=$((10#${BASH_REMATCH[1]})) last=$((10#${BASH_REMATCH[3]:-${BASH_REMATCH[1]}}))
+            for (( ; n <= last; n++)); do covered[n]=1; done
+        fi
+    done <"$outlog"
+    [ -n "$dir" ] || return 0
+    case $dir in -*) dir=./$dir ;; esac
+    orig=$dir/originals
+    [ -d "$orig" ] || return 0
+    for path in "$orig"/第*集.mp4; do
+        name=${path##*/}
+        [[ -f $path && $name =~ ^第([0-9]+)集\.mp4$ && -n ${covered[10#${BASH_REMATCH[1]}]:-} ]] || continue
+        [ ! -e "$dir/$name" ] && [ ! -e "$dir/.$name.normalize.mp4" ] &&
+            [ ! -e "$dir/.$name.reencode.mp4" ] || continue
+        merged+=("$path")
+    done
+    if [ ${#merged[@]} -gt 0 ]; then
+        if ! rm -f -- "${merged[@]}"; then
+            echo "warning: could not delete every original in $orig; the merge itself is complete" >&2
+            return 0
+        fi
+        echo "deleted ${#merged[@]} merged original(s) from $orig" >&2
+    fi
+    rmdir -- "$orig" 2>/dev/null && rmdir -- "$dir" 2>/dev/null
+    return 0
+}
 # ohg, the normalize and re-encode scripts and sleep run in the background and are waited on,
 # so a signal reaches this trap at once. Non-interactive bash starts background
 # jobs with SIGINT ignored, hence forwarding TERM, which ohg and
@@ -246,6 +290,7 @@ while :; do
     wait "$tee_out" "$tee_err"
     tee_out= tee_err=
     if [ $rc -eq 0 ]; then
+        [ "${KEEP_ORIGINALS:-0}" = 1 ] || delete_merged_originals
         echo "=== done in $attempt round(s) ===" >&2
         exit 0
     fi

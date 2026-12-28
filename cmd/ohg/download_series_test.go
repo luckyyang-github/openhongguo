@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -64,7 +65,7 @@ func envWithOverrides(overrides map[string]string) []string {
 	// Clear wrapper configuration inherited from the developer's environment so tests stay deterministic.
 	for _, key := range []string{
 		"OHG", "REENCODE", "NORMALIZE", "MAX_ATTEMPTS", "RETRY_DELAY", "MAX_DELAY",
-		"RETRY_FOR", "KEEP_PROXY", "KEEP_EPISODES", "CQ", "JOBS", "SIZE", "MAX_CROP",
+		"RETRY_FOR", "KEEP_PROXY", "KEEP_EPISODES", "KEEP_ORIGINALS", "CQ", "JOBS", "SIZE", "MAX_CROP",
 	} {
 		delete(merged, key)
 	}
@@ -566,6 +567,103 @@ printf '%%s' $((count + 1)) > %[1]s
 	}
 }
 
+// Once every merge is done the originals of the merged episodes go, including
+// those in a part an earlier run merged. An original whose episode is still
+// there or mid-swap, one outside the selection, and files the scripts did not
+// put there stay.
+func TestDownloadSeriesDeletesMergedOriginals(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash is not installed")
+	}
+	scriptPath, err := filepath.Abs("../../scripts/download-series.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	basePath := makeStubBinDir(t) + string(os.PathListSeparator) + os.Getenv("PATH")
+	const deleted = "merged\t-out/第7季_第001-008集.mp4\texists\n" +
+		"9\t-out/第7季/第009集.mp4\t1024\n" +
+		"merged\t-out/第7季_第009集.mp4\t1 episodes\n" +
+		"verified\t-out/第7季_第009集.mp4\n" +
+		"9\t-out/第7季/第009集.mp4\tdeleted\n"
+	merged := []string{"originals/第001集.mp4", "originals/第008集.mp4", "originals/第009集.mp4"}
+	unmerged := []string{
+		"第003集.mp4", "originals/第003集.mp4",
+		".第004集.mp4.reencode.mp4", "originals/第004集.mp4",
+		".第005集.mp4.normalize.mp4", "originals/第005集.mp4",
+		"originals/第006集 备份.mp4", "originals/notes.txt",
+		"originals/第010集.mp4", // kept from another selection
+	}
+	both := append(append([]string{}, merged...), unmerged...)
+	for _, tc := range []struct {
+		name   string
+		env    map[string]string
+		stdout string
+		exit   int
+		files  []string
+		want   []string
+	}{
+		{name: "all merged removes the directory", stdout: deleted, files: merged},
+		{name: "unselected, unmerged and foreign files stay", stdout: deleted, files: both, want: unmerged},
+		{name: "KEEP_ORIGINALS keeps them", env: map[string]string{"KEEP_ORIGINALS": "1"}, stdout: deleted, files: merged, want: merged},
+		{name: "no episode deleted", env: map[string]string{"KEEP_EPISODES": "1"}, stdout: "9\t-out/第7季/第009集.mp4\texists\n", files: merged, want: merged},
+		{name: "failed round", stdout: deleted, exit: 1, files: merged, want: merged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := t.TempDir()
+			episodeDir := filepath.Join(workDir, "-out", "第7季")
+			for _, name := range tc.files {
+				path := filepath.Join(episodeDir, name)
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ohgPath := filepath.Join(t.TempDir(), "stub-ohg")
+			writeExecutable(t, ohgPath, fmt.Sprintf("#!/usr/bin/env bash\nprintf %%s %s\nexit %d\n", shellSingleQuote(tc.stdout), tc.exit))
+
+			env := map[string]string{"PATH": basePath, "OHG": ohgPath, "MAX_ATTEMPTS": "1"}
+			for k, v := range tc.env {
+				env[k] = v
+			}
+			cmd := exec.Command("bash", scriptPath, "7684198070774402110", "第7季", "--dir", "-out")
+			cmd.Dir = workDir
+			cmd.Env = envWithOverrides(env)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			_ = cmd.Run()
+			if got := cmd.ProcessState.ExitCode(); got != tc.exit {
+				t.Fatalf("exit %d, want %d\nstderr:\n%s", got, tc.exit, stderr.String())
+			}
+
+			var got []string
+			err := filepath.WalkDir(episodeDir, func(path string, d os.DirEntry, err error) error {
+				if err == nil && !d.IsDir() {
+					rel, _ := filepath.Rel(episodeDir, path)
+					got = append(got, rel)
+				}
+				return err
+			})
+			if len(tc.want) == 0 {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("episode directory left with %q, err=%v\nstderr:\n%s", got, err, stderr.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := append([]string{}, tc.want...)
+			sort.Strings(want)
+			sort.Strings(got)
+			if strings.Join(got, "\n") != strings.Join(want, "\n") {
+				t.Fatalf("files left %q, want %q\nstderr:\n%s", got, want, stderr.String())
+			}
+		})
+	}
+}
+
 // requireNVENC skips a test that runs reencode-episodes.sh for real where its
 // tools or a usable NVENC device are missing.
 func requireNVENC(t *testing.T) {
@@ -805,8 +903,10 @@ func TestDownloadSeriesAutoReencodesEndToEndGPU(t *testing.T) {
 		"OHG_CONFIG_DIR":      configDir,
 		"JOBS":                "2",
 		// The real lossless step runs first and declines: the episodes'
-		// time bases differ (25 and 30 fps).
-		"NORMALIZE": normalizePath,
+		// heights differ by 2 rows and no cropping is allowed.
+		"NORMALIZE":      normalizePath,
+		"MAX_CROP":       "0",
+		"KEEP_ORIGINALS": "1",
 	})
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -884,6 +984,22 @@ func TestDownloadSeriesAutoReencodesEndToEndGPU(t *testing.T) {
 		if !bytes.Equal(gotBytes, wantBytes) {
 			t.Fatalf("original %s bytes differ (got %d, want %d)", name, len(gotBytes), len(wantBytes))
 		}
+	}
+
+	// By default the originals go with the episodes, leaving only the merge.
+	again := exec.Command("bash", scriptPath, seriesID, "第1季")
+	again.Dir = t.TempDir()
+	for _, kv := range cmd.Env {
+		if !strings.HasPrefix(kv, "KEEP_ORIGINALS=") {
+			again.Env = append(again.Env, kv)
+		}
+	}
+	if out, err := again.CombinedOutput(); err != nil || !strings.Contains(string(out), "deleted 2 merged original(s)") {
+		t.Fatalf("default run: %v\n%s", err, out)
+	}
+	entries, err := os.ReadDir(filepath.Join(again.Dir, seriesTitle))
+	if err != nil || len(entries) != 1 || entries[0].Name() != "第1季.mp4" {
+		t.Fatalf("default run left %v, %v; want only the merged file", entries, err)
 	}
 }
 

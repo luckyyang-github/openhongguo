@@ -285,20 +285,98 @@ func TestNormalizeEpisodesCropOnly(t *testing.T) {
 	}
 }
 
+// Masters at different frame rates count time in different time bases. Every
+// episode moves to the common multiple, where each packet keeps its exact
+// time, so they merge without re-encoding at their own frame rates.
+func TestNormalizeEpisodesTimeBases(t *testing.T) {
+	probe := func(t *testing.T, path, entries string) string {
+		t.Helper()
+		out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0",
+			"-show_entries", entries, "-of", "csv=p=0", path).Output()
+		if err != nil {
+			t.Fatalf("ffprobe %s: %v", path, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	for _, tc := range []struct {
+		name, size1, size2, rate2, timescale2, size, tag, timeBase, rewrite string
+	}{
+		{name: "frame rates", size1: "64x64", size2: "66x64", rate2: "12", size: "64,64", tag: "hev1", timeBase: "1/61440", rewrite: "2 of 2"},
+		// The same master at twice the timescale: the first episode moves to
+		// it, and the second is already there. At 66 wide the SPS already has
+		// the conformance window that cropping writes.
+		{name: "one already there", size1: "66x64", size2: "66x64", rate2: "10", timescale2: "20480", size: "66,64", tag: "hvc1", timeBase: "1/20480", rewrite: "1 of 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNormalizeFixture(t) // the subtest's t, which clip may skip
+			dir := t.TempDir()
+			ep1, ep2 := filepath.Join(dir, "第001集.mp4"), filepath.Join(dir, "第002集.mp4")
+			f.clip(ep1, tc.size1, "10", "red")
+			f.clip(ep2, tc.size2, tc.rate2, "blue")
+			if tc.timescale2 != "" {
+				src := filepath.Join(t.TempDir(), "src.mp4")
+				if err := os.Rename(ep2, src); err != nil {
+					t.Fatal(err)
+				}
+				if out, err := exec.Command("ffmpeg", "-v", "error", "-nostdin", "-i", src, "-map", "0", "-c", "copy",
+					"-tag:v", "hvc1", "-video_track_timescale", tc.timescale2, ep2).CombinedOutput(); err != nil {
+					t.Fatalf("remux: %v: %s", err, out)
+				}
+			}
+			if tb1, tb2 := probe(t, ep1, "stream=time_base"), probe(t, ep2, "stream=time_base"); tb1 == tb2 {
+				t.Fatalf("fixture: both time bases are %s", tb1)
+			}
+			crop := []string{"-vf", "crop=" + strings.Replace(tc.size, ",", ":", 1) + ":0:0"}
+			want1, want2 := f.frames(ep1, crop...), f.frames(ep2, crop...)
+			times := map[string]string{ep1: probe(t, ep1, "packet=pts_time,dts_time"), ep2: probe(t, ep2, "packet=pts_time,dts_time")}
+
+			code, stderr := f.run(dir)
+			if code != 0 || !strings.Contains(stderr, "converting them exactly to "+tc.timeBase) ||
+				!strings.Contains(stderr, tc.rewrite+" episodes to rewrite") {
+				t.Fatalf("exit %d:\n%s", code, stderr)
+			}
+			for path, want := range times {
+				if got := f.video(path); got != tc.size+","+tc.tag {
+					t.Fatalf("%s video = %s, want %s,%s", path, got, tc.size, tc.tag)
+				}
+				if got := probe(t, path, "stream=time_base"); got != tc.timeBase {
+					t.Fatalf("%s time base = %s, want %s", path, got, tc.timeBase)
+				}
+				if got := probe(t, path, "packet=pts_time,dts_time"); got != want {
+					t.Fatalf("%s packet times changed:\n%s\nwant\n%s", path, got, want)
+				}
+			}
+			if code, stderr := f.run(dir); code != 0 || !strings.Contains(stderr, "0 of 2 episodes to rewrite") {
+				t.Fatalf("second run: exit %d:\n%s", code, stderr)
+			}
+
+			out := filepath.Join(t.TempDir(), "merged.mp4")
+			episodes := []media.EpisodeFile{{Name: "第001集.mp4"}, {Name: "第002集.mp4"}, {Name: "第001集.mp4"}}
+			if err := media.ConcatVerified(context.Background(), dir, episodes, out); err != nil {
+				t.Fatal(err)
+			}
+			// Passthrough, since the merge changes frame rate mid-file.
+			if got, want := f.frames(out, "-fps_mode", "passthrough"), want1+" "+want2+" "+want1; got != want {
+				t.Fatal("merged file decodes to other frames than the episodes")
+			}
+		})
+	}
+}
+
 // Episodes that need re-encoding get exit 3 before anything is touched:
-// different time bases, or, when only the in-band form would merge them,
+// frame sizes too far apart, or, when only the in-band form would merge them,
 // limits that cannot be raised to match, such as a different number of
 // temporal sub-layers.
 func TestNormalizeEpisodesDeclines(t *testing.T) {
-	f := newNormalizeFixture(t)
 	for _, tc := range []struct {
 		name, size2, rate2, why string
 		params2                 []string
 	}{
-		{name: "time base", size2: "64x64", rate2: "12", why: "differ"},
+		{name: "frame size", size2: "96x64", rate2: "10", why: "more than MAX_CROP=16"},
 		{name: "temporal sub-layers", size2: "66x64", rate2: "10", params2: []string{"temporal-layers=1"}, why: "temporal sub-layers"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			f := newNormalizeFixture(t) // the subtest's t, which clip may skip
 			if _, err := exec.LookPath("python3"); err != nil && tc.params2 != nil {
 				t.Skip("python3 is not installed")
 			}

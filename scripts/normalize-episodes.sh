@@ -31,22 +31,30 @@
 # configuration's, are dropped first, so hevc_mp4toannexb repeats the raised
 # ones before each IRAP picture.
 #
+# Masters at different frame rates also count time in different MP4 time
+# bases (1/12288 s for 24 fps, 1/15360 s for 30 fps), and a merged track has
+# only one. Every episode is then rewritten to the least common multiple of
+# the timescales (1/61440 s), where each timestamp is still a whole number of
+# ticks: no frame moves, and each episode keeps its frame rate.
+#
 # Each new file is checked before it replaces its episode: same packet count
-# per stream, same video start and duration, and every decoded frame equal
-# to the original's, cropped the same way. The original moves to
+# per stream, same video start and duration, the same time for every video
+# packet when the time base changed, and every decoded frame equal to the
+# original's, cropped the same way. The original moves to
 # <download-dir>/originals/. An episode is done when its original is there
-# and its file already has the target size and tag; anything else (such as a
-# re-encode left by reencode-episodes.sh) is rebuilt from the original, so
-# an interrupted run resumes. Delete originals/ once the merged file looks
-# right.
+# and its file already has the target size, tag and time base; anything else
+# (such as a re-encode left by reencode-episodes.sh) is rebuilt from the
+# original, so an interrupted run resumes. Delete originals/ once the merged
+# file looks right; download-series.sh does so itself after its merge.
 #
 # Exit status: 0 done or nothing to do, 1 error, 2 bad arguments, 3 the
-# episodes cannot be made mergeable this way (other codecs, pixel formats,
-# time bases or stream layouts, sizes more than MAX_CROP apart, or, when the
-# in-band form needs limits raised, different temporal sub-layer layouts, a
-# picture buffer beyond what an episode's level allows, in-band parameter
-# sets other than the decoder configuration's, or no python3); nothing was
-# changed then, and scripts/reencode-episodes.sh is the fallback.
+# episodes cannot be made mergeable this way (other codecs, pixel formats or
+# stream layouts, time bases without a usable common multiple, sizes more
+# than MAX_CROP apart, or, when the in-band form needs limits raised,
+# different temporal sub-layer layouts, a picture buffer beyond what an
+# episode's level allows, in-band parameter sets other than the decoder
+# configuration's, or no python3); nothing was changed then, and
+# scripts/reencode-episodes.sh is the fallback.
 #
 # Environment:
 #   JOBS      episodes processed at once (default 4)
@@ -155,7 +163,8 @@ for name in "${sources[@]}"; do
     info[$name]=$(probe_file "$(source_of "$name")") || { echo "ffprobe failed on $name" >&2; exit 1; }
 done
 
-# Everything but size, tag and decoder configuration must already agree.
+# Everything but size, time base, tag and decoder configuration must already
+# agree.
 not_normalizable() {
     echo "cannot normalize without re-encoding: $1" >&2
     exit 3
@@ -165,11 +174,13 @@ IFS='|' read -r codec0 profile0 pix0 tb0 _ _ _ _ layout0 <<<"${info[$first]}"
 [ "$codec0" = hevc ] || not_normalizable "$first is $codec0, not HEVC"
 [ "$pix0" = yuv420p ] || not_normalizable "$first is $pix0, not yuv420p"
 min_w= min_h= max_w=0 max_h=0
+declare -A time_bases=()
 for name in "${sources[@]}"; do
     IFS='|' read -r codec profile pix tb w h _ _ layout <<<"${info[$name]}"
-    if [ "$codec|$profile|$pix|$tb|$layout" != "$codec0|$profile0|$pix0|$tb0|$layout0" ]; then
-        not_normalizable "$name ($codec $profile $pix $tb $layout) and $first ($codec0 $profile0 $pix0 $tb0 $layout0) differ"
+    if [ "$codec|$profile|$pix|$layout" != "$codec0|$profile0|$pix0|$layout0" ]; then
+        not_normalizable "$name ($codec $profile $pix $layout) and $first ($codec0 $profile0 $pix0 $layout0) differ"
     fi
+    time_bases[$tb]=1
     [ -z "$min_w" ] || [ "$w" -lt "$min_w" ] && min_w=$w
     [ -z "$min_h" ] || [ "$h" -lt "$min_h" ] && min_h=$h
     [ "$w" -gt "$max_w" ] && max_w=$w
@@ -179,6 +190,28 @@ if [ $((max_w - min_w)) -gt "$max_crop" ] || [ $((max_h - min_h)) -gt "$max_crop
     not_normalizable "frame sizes range from ${min_w}x$min_h to ${max_w}x$max_h, more than MAX_CROP=$max_crop pixels apart"
 fi
 width=$min_w height=$min_h
+
+# Different time bases become the least common multiple of their timescales,
+# where every timestamp stays a whole number of ticks. The edit list counts in
+# the movie timescale, by default milliseconds, which would round the
+# durations, so that is set to the same. ffmpeg takes a 32-bit signed value.
+time_base=$tb0 retime=()
+if [ ${#time_bases[@]} -gt 1 ]; then
+    mapfile -t mixed < <(printf '%s\n' "${!time_bases[@]}" | sort -V)
+    timescale=1
+    for tb in "${mixed[@]}"; do
+        [[ $tb =~ ^1/([1-9][0-9]{0,8})$ ]] ||
+            not_normalizable "the time bases (${mixed[*]}) differ and $tb cannot be converted exactly"
+        n=${BASH_REMATCH[1]} a=$timescale b=${BASH_REMATCH[1]}
+        while [ "$b" -ne 0 ]; do r=$((a % b)) a=$b b=$r; done
+        timescale=$((timescale / a * n))
+        [ "$timescale" -le 2147483647 ] ||
+            not_normalizable "the time bases (${mixed[*]}) have no common multiple that MP4 can hold"
+    done
+    time_base=1/$timescale
+    retime=(-video_track_timescale "$timescale" -movie_timescale "$timescale")
+    echo "the episodes' time bases differ (${mixed[*]}); converting them exactly to $time_base" >&2
+fi
 
 # The new conformance window keeps each episode's left and top offsets and
 # crops the rest from the right and bottom, so no picture moves. The SPS is
@@ -325,14 +358,14 @@ else
 fi
 echo "target ${width}x$height, $tag; $configs decoder configuration(s) after cropping" >&2
 
-# An episode is done when its file has the target size, tag and decoder
-# configuration: one rewritten earlier (its original kept), or, with hvc1, one
-# that needed no change. A re-encode left by reencode-episodes.sh has another
-# configuration, so it is rebuilt from its original.
+# An episode is done when its file has the target size, time base, tag and
+# decoder configuration: one rewritten earlier (its original kept), or, with
+# hvc1, one that needed no change. A re-encode left by reencode-episodes.sh
+# has another configuration, so it is rebuilt from its original.
 matches_target() {
-    local w h t hash
-    IFS='|' read -r _ _ _ _ w h t hash _ <<<"$2"
-    [ "$w" = "$width" ] && [ "$h" = "$height" ] && [ "$t" = "$tag" ] && [ "$hash" = "${expected[$1]}" ]
+    local tb w h t hash
+    IFS='|' read -r _ _ _ tb w h t hash _ <<<"$2"
+    [ "$tb" = "$time_base" ] && [ "$w" = "$width" ] && [ "$h" = "$height" ] && [ "$t" = "$tag" ] && [ "$hash" = "${expected[$1]}" ]
 }
 pending=()
 for name in "${episodes[@]}"; do
@@ -352,6 +385,26 @@ stream_counts() {
 video_timing() {
     ffprobe -v error -select_streams v:0 -show_entries stream=start_time,duration -of csv=p=0 "$1"
 }
+# MD5 of every video packet's presentation and decode time in ticks of the
+# target time base, given how many of those one of the file's own ticks is.
+packet_times() {
+    ffprobe -v error -select_streams v:0 -show_entries packet=pts,dts -of csv=p=0 "$1" |
+        awk -F, -v k="$2" '{
+            for (i = 1; i <= 2; i++) printf "%s ", ($i ~ /^-?[0-9]+$/ ? sprintf("%.0f", $i * k) : "?" $i)
+            print ""
+        }' | md5sum
+}
+# Whether two "start,duration" pairs agree. A changed time base allows the
+# duration 1 ms: the source's edit list rounded it to milliseconds, and the
+# new one is exact.
+same_timing() {
+    [ "$1" != "$2" ] || return 0
+    [ ${#retime[@]} -gt 0 ] && [ "${1%%,*}" = "${2%%,*}" ] &&
+        awk -v a="${1#*,}" -v b="${2#*,}" 'BEGIN {
+            d = a - b
+            exit !(a ~ /^[0-9.]+$/ && b ~ /^[0-9.]+$/ && d <= 0.001 && d >= -0.001)
+        }'
+}
 # MD5 of every decoded frame, in output order, without timestamps.
 frame_hashes() {
     ffmpeg -v error -nostdin -i "$1" -map 0:v:0 "${@:2}" -f framemd5 - | awk -F, '!/^#/ { print $NF }' | md5sum
@@ -359,10 +412,10 @@ frame_hashes() {
 
 # Runs as a background job; see reencode-episodes.sh for the signal handling.
 normalize_one() {
-    local name=$1 src tmp want got ff= hash input raised=
+    local name=$1 src tmp want got ff= tb hash input raised=
     src=$(source_of "$name")
     tmp=$dir/.$name.normalize.mp4
-    IFS='|' read -r _ _ _ _ _ _ _ hash _ <<<"${info[$name]}"
+    IFS='|' read -r _ _ _ tb _ _ _ hash _ <<<"${info[$name]}"
     [ -z "${raise_hash[$hash]:-}" ] || raised=$dir/.$name.raise.mp4
     trap 'kill -TERM "$ff" 2>/dev/null; wait "$ff" 2>/dev/null; rm -f "$tmp" ${raised:+"$raised" "$raised.strip.mp4"}; exit 130' INT TERM
     # The rewrite starts from the raised copy; every check below still
@@ -377,7 +430,7 @@ normalize_one() {
         input=$raised
     fi
     ffmpeg -v error -nostdin -y -i "$input" -map 0 -map_metadata 0 -c copy \
-        -bsf:v "${bsf_head}hevc_metadata=${crop[$name]}" -tag:v "$tag" -f mp4 "$tmp" &
+        -bsf:v "${bsf_head}hevc_metadata=${crop[$name]}" -tag:v "$tag" "${retime[@]}" -f mp4 "$tmp" &
     ff=$!
     wait "$ff"
     local rc=$?
@@ -394,10 +447,18 @@ normalize_one() {
         return 1
     fi
     want=$(video_timing "$src") got=$(video_timing "$tmp")
-    if [ "$want" != "$got" ]; then
+    if ! same_timing "$want" "$got"; then
         rm -f "$tmp"
         echo "$name: video start/duration changed from $want to $got" >&2
         return 1
+    fi
+    if [ ${#retime[@]} -gt 0 ]; then
+        want=$(packet_times "$src" $((${time_base#1/} / ${tb#1/}))) got=$(packet_times "$tmp" 1)
+        if [ "$want" != "$got" ]; then
+            rm -f "$tmp"
+            echo "$name: video timestamps changed in the conversion from $tb to $time_base" >&2
+            return 1
+        fi
     fi
     # The decoder can only switch to this episode's parameter sets if its
     # first picture carries them.
