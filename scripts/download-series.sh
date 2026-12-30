@@ -45,11 +45,19 @@
 # --new-device discards the anonymous device once, before the first round
 # (ohg device reset), so the run registers a new one; it is rarely needed.
 #
+# --lower-music[=DB] lowers the background music of every merged file by DB
+# (default 20) so that speech stands out, with scripts/lower-music.sh: each
+# <name>.mp4 gets a <name>_音乐减弱.mp4 beside it and stays as it is. With
+# the merged files already on disk only this step runs, so the same command
+# also works after a finished download. It needs an NVIDIA GPU; its first use
+# installs about 7 GB into .tools/ before the download starts.
+#
 # Environment:
 #   OHG             ohg binary (default: bin/ohg in this repo, else ohg on PATH)
 #   REENCODE        re-encode script (default: scripts/reencode-episodes.sh); CQ, JOBS and SIZE pass through
 #   NORMALIZE       lossless normalize script (default: scripts/normalize-episodes.sh); JOBS and
 #                   MAX_CROP pass through; "none" goes straight to re-encoding
+#   LOWER_MUSIC     music-lowering script (default: scripts/lower-music.sh)
 #   MAX_ATTEMPTS    rounds before giving up; 0 = no limit (default 0)
 #   RETRY_DELAY     seconds between rounds, doubled each failure (default 60)
 #   MAX_DELAY       cap for RETRY_DELAY growth (default 900)
@@ -75,13 +83,22 @@ merge_name=$2
 set -- "$1" "${@:3}"
 # --new-device acts once, below; handed to every round it would register a
 # new device on each retry. After a "--" it is an operand and stays.
-new_device=0
+# --lower-music is this script's own flag; ohg does not know it.
+new_device=0 music_db=
 kept=() after_dashdash=0
 for arg in "$@"; do
     if [ $after_dashdash -eq 0 ]; then
         case $arg in
         --) after_dashdash=1 ;;
         --new-device) new_device=1; continue ;;
+        --lower-music) music_db=20; continue ;;
+        --lower-music=*)
+            music_db=${arg#*=}
+            if ! [[ $music_db =~ ^[1-9][0-9]?$ ]] || [ "$music_db" -gt 60 ]; then
+                echo "--lower-music takes a whole number of dB from 1 to 60" >&2
+                exit 2
+            fi
+            continue ;;
         esac
     fi
     kept+=("$arg")
@@ -93,6 +110,7 @@ ohg=${OHG:-$repo_root/bin/ohg}
 [ -x "$ohg" ] || ohg=$(command -v ohg) || { echo "ohg not found; run: go build -o bin/ohg ./cmd/ohg" >&2; exit 1; }
 reencode=${REENCODE:-$repo_root/scripts/reencode-episodes.sh}
 normalize=${NORMALIZE:-$repo_root/scripts/normalize-episodes.sh}
+lower_music=${LOWER_MUSIC:-$repo_root/scripts/lower-music.sh}
 for tool in ffmpeg ffprobe; do
     command -v "$tool" >/dev/null || { echo "$tool not found on PATH" >&2; exit 1; }
 done
@@ -102,6 +120,11 @@ done
 if [ "${KEEP_PROXY:-0}" != 1 ]; then
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY ftp_proxy FTP_PROXY
     export no_proxy='*' NO_PROXY='*'
+fi
+
+# Set up before the download, which can take hours, so a failed setup shows now.
+if [ -n "$music_db" ]; then
+    "$lower_music" --setup || { echo "cannot set up --lower-music (see above)" >&2; exit 1; }
 fi
 
 if [ $new_device -eq 1 ]; then
@@ -257,10 +280,38 @@ delete_merged_originals() {
     rmdir -- "$orig" 2>/dev/null && rmdir -- "$dir" 2>/dev/null
     return 0
 }
-# ohg, the normalize and re-encode scripts and sleep run in the background and are waited on,
-# so a signal reaches this trap at once. Non-interactive bash starts background
-# jobs with SIGINT ignored, hence forwarding TERM, which ohg and
-# both scripts handle like Ctrl-C.
+# Lowers the music of every merged file the last round reported, new or
+# already there, that has no lowered copy yet.
+lower_merged_music() {
+    local key path state out rc
+    local -a files=()
+    [ -n "$music_db" ] || return 0
+    while IFS=$'\t' read -r key path state; do
+        [ "$key" = merged ] && files+=("$path")
+    done <"$outlog"
+    for path in ${files[@]+"${files[@]}"}; do
+        case $path in -*) path=./$path ;; esac
+        out=${path%.*}_音乐减弱.mp4
+        if [ -e "$out" ]; then
+            echo "music already lowered: $out" >&2
+            continue
+        fi
+        echo "=== lowering the music of $path by $music_db dB ===" >&2
+        "$lower_music" --music-db "$music_db" "$path" "$out" &
+        child=$!
+        wait "$child"
+        rc=$?
+        child=
+        if [ $rc -ne 0 ]; then
+            echo "lowering the music failed (exit $rc); $path is complete, re-run the same command to retry only this step" >&2
+            return $rc
+        fi
+    done
+}
+# ohg, the normalize, re-encode and music scripts and sleep run in the
+# background and are waited on, so a signal reaches this trap at once.
+# Non-interactive bash starts background jobs with SIGINT ignored, hence
+# forwarding TERM, which ohg and the scripts handle like Ctrl-C.
 on_signal() {
     [ -n "$child" ] && kill -TERM "$child" 2>/dev/null && wait "$child" 2>/dev/null
     [ -n "$tee_out" ] && kill -TERM "$tee_out" 2>/dev/null
@@ -291,6 +342,7 @@ while :; do
     tee_out= tee_err=
     if [ $rc -eq 0 ]; then
         [ "${KEEP_ORIGINALS:-0}" = 1 ] || delete_merged_originals
+        lower_merged_music || exit $?
         echo "=== done in $attempt round(s) ===" >&2
         exit 0
     fi
@@ -299,6 +351,10 @@ while :; do
         exit 2
     fi
     if grep -q 'file already exists' "$errlog"; then
+        if [ -n "$music_db" ] && grep -q '^merged' "$outlog"; then
+            lower_merged_music
+            exit $?
+        fi
         echo "already merged (see above); delete the merged file to merge again" >&2
         exit "$rc"
     fi

@@ -153,6 +153,7 @@ scripts/download-series.sh "https://hongguoduanju.com/detail?series_id=${SERIES_
 - 带 `--pick` 时只在启动时选一次，之后每轮都用选中的剧 ID。
 - 设备配额用尽时 `ohg download` 自己换设备（见上文，`--device-resets` 原样传入每一轮）。带 `--new-device` 时只在第一轮之前额外换一次匿名设备（等同 `ohg device reset`），之后各轮沿用新设备，一般用不到。
 - 每轮开始时检查已下载的分集，不完整的删除重下（见上文）。
+- 带 `--lower-music` 时，合并后再压低背景音乐、突出人声，另存一份成片（见下文“压低背景音乐”）。
 - 脚本收到 Ctrl-C 或 `kill` 时，会把信号转发给正在运行的下载、无损处理或重编码，然后退出。
 - 默认清除 `http_proxy` 等代理变量，所有请求直连。设 `KEEP_PROXY=1` 保留代理。
 - 直连要求 `ffmpeg` 能自行解析域名。完全静态链接的 glibc 版 FFmpeg（例如 johnvansickle.com 的构建）解析 DNS 时会段错误。应改用动态链接的版本，例如发行版软件包或 conda-forge 的 `ffmpeg`。
@@ -196,6 +197,21 @@ scripts/reencode-episodes.sh 下载目录
 - 用旧版脚本重编码过的目录，重跑时会把已完成的集视为完成，最后的格式检查会列出仍不一致的集。
 - 通过 `scripts/download-series.sh` 下载时会自动调用该脚本并紧接着合并，合并后自动删除 `originals/`；直接调用 `ohg download` 时按上述命令手动运行，完成后重跑原来的下载命令即可合并，成片确认没有问题后自行删除 `originals/`。
 - 环境变量：`CQ` 设质量，数值越小画质越好、文件越大，默认 24；`JOBS` 设同时编码的集数，默认 3；`SIZE` 指定目标尺寸，例如 `1080x1920`（通过 `scripts/download-series.sh` 自动调用时同样生效）。
+
+#### 压低背景音乐
+
+背景音乐盖过对白时，给 `scripts/download-series.sh` 加 `--lower-music`：
+
+```sh
+scripts/download-series.sh "https://hongguoduanju.com/detail?series_id=${SERIES_ID}" 第7季 --dir /mnt/d/Videos/某剧 --lower-music
+```
+
+- 每个成片 `第7季.mp4` 旁边多出一个 `第7季_音乐减弱.mp4`，原成片不动。视频流原样拷贝，写完逐包核对；音频重新编码为 AAC 192k。已有的 `_音乐减弱.mp4` 不覆盖，想换一个幅度重做时先删掉它。
+- 默认把音乐压低 20 dB，`--lower-music=12` 改为 12 dB，取 1 到 60 的整数。
+- 成片已经合并好时，加上这个选项重跑同一条命令，只做这一步，不重新下载。也可以直接处理一个文件：`scripts/lower-music.sh --music-db 20 成片.mp4`。
+- 用两个模型分离声音：先提取人声，再把剩下的分成音乐和音效，然后从原混音里减去音乐。所以人声和音效基本保持原样。漏进人声轨的音乐最多压低 12 dB，再多会伤到对白；音效轨里只有持续低音的部分按音乐处理。
+- 带歌词的歌曲可能被当成人声而保留；没有旋律的配乐音效可能被当成音效而保留。
+- 需要 NVIDIA 显卡和约 6 GB 空闲显存。首次使用时，下载剧集之前先在仓库的 `.tools/lower-music/`（git 忽略）里安装约 7 GB 的 Python 环境和模型，模型校验 SHA-256。下载慢时可用 `PIP_INDEX_URL` 和 `HF_ENDPOINT` 指定镜像。
 
 ### 弹幕
 

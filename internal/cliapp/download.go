@@ -153,11 +153,11 @@ func cmdDownload(ctx context.Context, args []string, d Dependencies) error {
 			parts = append(parts, part)
 			downloads = append(downloads, selected[part.start:part.end]...)
 		}
-		if len(parts) == 0 {
-			return fmt.Errorf("%s: %w", strings.Join(done, ", "), os.ErrExist)
-		}
 		for _, output := range done {
 			fmt.Fprintf(d.Stdout, "merged\t%s\texists\n", output)
+		}
+		if len(parts) == 0 {
+			return fmt.Errorf("%s: %w", strings.Join(done, ", "), os.ErrExist)
 		}
 	}
 	// Created only now, so a run that finds every part merged leaves no

@@ -65,7 +65,7 @@ func envWithOverrides(overrides map[string]string) []string {
 	// Clear wrapper configuration inherited from the developer's environment so tests stay deterministic.
 	for _, key := range []string{
 		"OHG", "REENCODE", "NORMALIZE", "MAX_ATTEMPTS", "RETRY_DELAY", "MAX_DELAY",
-		"RETRY_FOR", "KEEP_PROXY", "KEEP_EPISODES", "KEEP_ORIGINALS", "CQ", "JOBS", "SIZE", "MAX_CROP",
+		"RETRY_FOR", "KEEP_PROXY", "KEEP_EPISODES", "KEEP_ORIGINALS", "LOWER_MUSIC", "CQ", "JOBS", "SIZE", "MAX_CROP",
 	} {
 		delete(merged, key)
 	}
@@ -1167,5 +1167,142 @@ printf 'merged\tout/第11季.mp4\t1 episodes\n'
 	}
 	if !strings.Contains(stderr.String(), "discarding the anonymous device") {
 		t.Fatalf("stderr missing the reset notice:\n%s", stderr.String())
+	}
+}
+
+func TestDownloadSeriesLowersMusicOfMergedFiles(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash is not installed")
+	}
+	scriptPath, err := filepath.Abs("../../scripts/download-series.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	basePath := makeStubBinDir(t) + string(os.PathListSeparator) + os.Getenv("PATH")
+	const merged = "merged\t-out/第7季_第001-150集.mp4\texists\n" +
+		"151\t-out/第7季/第151集.mp4\t1024\n" +
+		"merged\t-out/第7季_第151集.mp4\t1 episodes\n"
+	const first, second = "./-out/第7季_第001-150集", "./-out/第7季_第151集"
+	lowered := func(db, path string) string {
+		return "music --music-db " + db + " " + path + ".mp4 " + path + "_音乐减弱.mp4"
+	}
+	for _, tc := range []struct {
+		name     string
+		flag     string
+		stderr   string
+		ohgExit  int
+		setup    int
+		music    int
+		existing string
+		exit     int
+		want     []string // the calls of ohg and the music script, in order
+	}{
+		{name: "off by default", want: []string{"ohg"}},
+		{name: "default level", flag: "--lower-music", want: []string{"music --setup", "ohg", lowered("20", first), lowered("20", second)}},
+		{name: "given level", flag: "--lower-music=12", want: []string{"music --setup", "ohg", lowered("12", first), lowered("12", second)}},
+		{name: "lowered copy kept", flag: "--lower-music", existing: first + "_音乐减弱.mp4", want: []string{"music --setup", "ohg", lowered("20", second)}},
+		{name: "everything merged before", flag: "--lower-music", stderr: "ohg: x: file already exists", ohgExit: 1, want: []string{"music --setup", "ohg", lowered("20", first), lowered("20", second)}},
+		{name: "failed round", flag: "--lower-music", ohgExit: 1, exit: 1, want: []string{"music --setup", "ohg"}},
+		{name: "failed setup stops before the download", flag: "--lower-music", setup: 1, exit: 1, want: []string{"music --setup"}},
+		{name: "failed lowering", flag: "--lower-music", music: 3, exit: 3, want: []string{"music --setup", "ohg", lowered("20", first)}},
+		{name: "bad level", flag: "--lower-music=loud", exit: 2},
+		{name: "level out of range", flag: "--lower-music=61", exit: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir, stateDir := t.TempDir(), t.TempDir()
+			if err := os.Mkdir(filepath.Join(workDir, "-out"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.existing != "" {
+				if err := os.WriteFile(filepath.Join(workDir, tc.existing), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			calls := filepath.Join(stateDir, "calls")
+			ohgPath, musicPath := filepath.Join(stateDir, "stub-ohg"), filepath.Join(stateDir, "stub-music")
+			writeExecutable(t, ohgPath, fmt.Sprintf(`#!/usr/bin/env bash
+case "$*" in *--lower-music*) echo "ohg got --lower-music" >> %[1]s ;; *) echo ohg >> %[1]s ;; esac
+printf %%s %[2]s
+echo %[3]s >&2
+exit %[4]d
+`, shellSingleQuote(calls), shellSingleQuote(merged), shellSingleQuote(tc.stderr), tc.ohgExit))
+			writeExecutable(t, musicPath, fmt.Sprintf(`#!/usr/bin/env bash
+echo "music $*" >> %s
+[ "$1" = --setup ] && exit %d
+exit %d
+`, shellSingleQuote(calls), tc.setup, tc.music))
+
+			args := []string{scriptPath, "7684198070774402110", "第7季", "--dir", "-out"}
+			if tc.flag != "" {
+				args = append(args, tc.flag)
+			}
+			cmd := exec.Command("bash", args...)
+			cmd.Dir = workDir
+			cmd.Env = envWithOverrides(map[string]string{"PATH": basePath, "OHG": ohgPath, "LOWER_MUSIC": musicPath, "MAX_ATTEMPTS": "1"})
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			_ = cmd.Run()
+			if got := cmd.ProcessState.ExitCode(); got != tc.exit {
+				t.Fatalf("exit %d, want %d\nstderr:\n%s", got, tc.exit, stderr.String())
+			}
+			raw, err := os.ReadFile(calls)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if got, want := strings.TrimSpace(string(raw)), strings.Join(tc.want, "\n"); got != want {
+				t.Fatalf("calls:\n%s\nwant:\n%s\nstderr:\n%s", got, want, stderr.String())
+			}
+		})
+	}
+}
+
+// Runs the real models, so only where scripts/lower-music.sh --setup has run.
+func TestLowerMusicKeepsVideoAndLowersMusicGPU(t *testing.T) {
+	requireNVENC(t)
+	scriptPath, err := filepath.Abs("../../scripts/lower-music.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat("../../.tools/lower-music/ready"); err != nil {
+		t.Skip("music separation is not set up")
+	}
+	dir := t.TempDir()
+	input, output := filepath.Join(dir, "-剧.mp4"), filepath.Join(dir, "-剧_音乐减弱.mp4")
+	// A sustained chord, which the models take for music, and no speech.
+	const chord = "0.08*(sin(2*PI*110*t)+sin(2*PI*220*t)+sin(2*PI*277.2*t)+sin(2*PI*329.6*t)+sin(2*PI*440*t)+sin(2*PI*554.4*t)+sin(2*PI*659.3*t))"
+	if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=20",
+		"-f", "lavfi", "-i", "aevalsrc='"+chord+"|"+chord+"':s=44100:d=20", "-c:v", "libx264", "-c:a", "aac", input).CombinedOutput(); err != nil {
+		t.Fatalf("make input: %v\n%s", err, out)
+	}
+	run := func() (string, error) {
+		cmd := exec.Command(scriptPath, "./-剧.mp4")
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	if out, err := run(); err != nil {
+		t.Fatalf("lower-music.sh: %v\n%s", err, out)
+	}
+	volume := func(path string) float64 {
+		out, err := exec.Command("ffmpeg", "-hide_banner", "-nostdin", "-i", path, "-vn", "-af", "volumedetect", "-f", "null", "-").CombinedOutput()
+		if err != nil {
+			t.Fatalf("volumedetect: %v\n%s", err, out)
+		}
+		_, rest, _ := strings.Cut(string(out), "mean_volume: ")
+		db, err := strconv.ParseFloat(strings.Fields(rest)[0], 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	if before, after := volume(input), volume(output); before-after < 19 || before-after > 21 {
+		t.Fatalf("music at %.1f dB, was %.1f dB; want it 20 dB lower", after, before)
+	}
+	// The script checks the video itself; a second run must not overwrite.
+	if out, err := run(); err == nil || !strings.Contains(out, "file already exists") {
+		t.Fatalf("rerun: %v\n%s", err, out)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, ".ohg-music-*")); len(left) != 0 {
+		t.Fatalf("temporary files left: %q", left)
 	}
 }

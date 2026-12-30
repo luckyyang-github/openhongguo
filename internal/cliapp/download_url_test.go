@@ -365,8 +365,9 @@ func TestDownloadSplitsMergeAndDeletesEpisodes(t *testing.T) {
 	}
 
 	// Everything merged: nothing is fetched again.
-	if svc, code, _, stderr := run(); code != ExitFailure || !strings.Contains(stderr, "file already exists") || len(svc.resolved) != 0 {
-		t.Fatalf("rerun: exit %d, resolved %v, stderr %s", code, svc.resolved, stderr)
+	if svc, code, out, stderr := run(); code != ExitFailure || !strings.Contains(stderr, "file already exists") || len(svc.resolved) != 0 ||
+		out != "merged\t"+first+"\texists\nmerged\t"+second+"\texists\n" {
+		t.Fatalf("rerun: exit %d, resolved %v, stdout %s, stderr %s", code, svc.resolved, out, stderr)
 	}
 	// A run that stopped before the second part resumes with it alone.
 	if err := os.Remove(second); err != nil {
